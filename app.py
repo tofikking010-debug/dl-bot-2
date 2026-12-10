@@ -3,8 +3,11 @@ import re
 import time
 import threading
 import requests
+import urllib3
 from bs4 import BeautifulSoup
 from flask import Flask, request, jsonify, render_template_string
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 app = Flask(__name__)
 
@@ -147,12 +150,13 @@ def run_worker(username, password, course_url, keys):
     state["running"] = True
     key_state = {"idx": 0}
     s = requests.Session()
+    s.verify = False
     s.headers.update({"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"})
 
     try:
         log("🔑 ወደ digitalamhara.et እየገባ ነው (Login)...")
         login_url = "https://digitalamhara.et/dl/login/index.php"
-        r = s.get(login_url, timeout=25)
+        r = s.get(login_url, timeout=25, verify=False)
         soup = BeautifulSoup(r.text, "html.parser")
         token_el = soup.find("input", {"name": "logintoken"})
         token = token_el["value"] if token_el else ""
@@ -162,7 +166,7 @@ def run_worker(username, password, course_url, keys):
             "logintoken": token,
             "username": username,
             "password": password
-        }, timeout=25)
+        }, timeout=25, verify=False)
 
         if "login/index.php" in r.url:
             log("❌ Login አልተሳካም! Username ወይም Password ተሳስቷል።")
@@ -174,7 +178,7 @@ def run_worker(username, password, course_url, keys):
         visited_urls = set()
 
         while state["running"]:
-            r = s.get(course_url, timeout=25)
+            r = s.get(course_url, timeout=25, verify=False)
             soup = BeautifulSoup(r.text, "html.parser")
             activities = soup.select("li.activity, .activity-item")
             did_something = False
@@ -192,7 +196,7 @@ def run_worker(username, password, course_url, keys):
                     if href in passed_quizzes:
                         continue
                     log(f"📝 Quiz ተገኘ: {title}")
-                    qr = s.get(href, timeout=25)
+                    qr = s.get(href, timeout=25, verify=False)
                     if "Receive a passing grade" in qr.text or "Done: Receive" in qr.text:
                         passed_quizzes.add(href)
                         log(f"✅ ቀድሞ ታልፏል: {title}")
@@ -202,13 +206,13 @@ def run_worker(username, password, course_url, keys):
                     form = qsoup.find("form", action=re.compile(r"startattempt\.php"))
                     if form:
                         fdata = {i["name"]: i.get("value", "") for i in form.find_all("input") if i.get("name")}
-                        ar = s.post(form["action"], data=fdata, timeout=25)
+                        ar = s.post(form["action"], data=fdata, timeout=25, verify=False)
                     else:
                         cont = qsoup.find("a", href=re.compile(r"attempt\.php"))
                         if not cont:
                             passed_quizzes.add(href)
                             continue
-                        ar = s.get(cont["href"], timeout=25)
+                        ar = s.get(cont["href"], timeout=25, verify=False)
 
                     while state["running"] and "attempt.php" in ar.url:
                         asoup = BeautifulSoup(ar.text, "html.parser")
@@ -270,7 +274,7 @@ def run_worker(username, password, course_url, keys):
                                 time.sleep(2.5)
 
                         post_data["next"] = "Next page"
-                        ar = s.post(aform["action"], data=post_data, timeout=25)
+                        ar = s.post(aform["action"], data=post_data, timeout=25, verify=False)
 
                     if "summary.php" in ar.url:
                         ssoup = BeautifulSoup(ar.text, "html.parser")
@@ -278,7 +282,7 @@ def run_worker(username, password, course_url, keys):
                         if sform:
                             sdata = {i["name"]: i.get("value", "") for i in sform.find_all("input") if i.get("name")}
                             sdata["finishattempt"] = "1"
-                            s.post(sform["action"], data=sdata, timeout=25)
+                            s.post(sform["action"], data=sdata, timeout=25, verify=False)
                             log(f"📤 Quiz ተልኳል (Submitted): {title}")
                     passed_quizzes.add(href)
                     did_something = True
@@ -286,7 +290,7 @@ def run_worker(username, password, course_url, keys):
 
                 if href not in visited_urls and "Done" not in act.get_text():
                     log(f"📚 እየተነበበ ነው: {title}")
-                    s.get(href, timeout=25)
+                    s.get(href, timeout=25, verify=False)
                     visited_urls.add(href)
                     did_something = True
                     time.sleep(0.5)
@@ -308,7 +312,7 @@ def index():
 def test_conn():
     try:
         t0 = time.time()
-        r = requests.get("https://digitalamhara.et/dl/login/index.php", timeout=15)
+        r = requests.get("https://digitalamhara.et/dl/login/index.php", timeout=15, verify=False)
         dt = round(time.time() - t0, 2)
         msg = f"✅ ግንኙነት ተሳክቷል! Status: {r.status_code} ({dt} ሰከንድ)"
         log(msg)
@@ -342,4 +346,4 @@ def status():
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
-      
+        
