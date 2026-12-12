@@ -3,6 +3,7 @@ import re
 import time
 import uuid
 import json
+import difflib
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin
@@ -40,7 +41,7 @@ def save_state_disk():
                 "current_user": state["current_user"],
                 "last_user_sig": state["last_user_sig"],
                 "certs": state["certs"],
-                "logs": state["logs"][-120:]
+                "logs": state["logs"][-150:]
             }
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             json.dump(snap, f, ensure_ascii=False)
@@ -66,14 +67,14 @@ def log(msg):
     t = time.strftime("%H:%M:%S")
     with state_lock:
         state["logs"].append(f"[{t}] {msg}")
-        if len(state["logs"]) > 250:
-            state["logs"] = state["logs"][-250:]
+        if len(state["logs"]) > 300:
+            state["logs"] = state["logs"][-300:]
 
 def set_step(msg):
     with state_lock:
         state["current_step"] = msg
 
-def make_session(pool_size=12, verify=False):
+def make_session(pool_size=14, verify=False):
     s = requests.Session()
     s.verify = verify
     adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
@@ -86,9 +87,9 @@ def make_session(pool_size=12, verify=False):
     return s
 
 def keep_alive_loop():
-    """Browser ብትዘጋም Render Free Tier እንዳይተኛ በየ3.5 ደቂቃ ራሱን ይቀሰቅሳል።"""
+    """Browser ብትዘጋም Render Free Tier እንዳይተኛ በየ3 ደቂቃ ራሱን ይቀሰቅሳል።"""
     while state["running"]:
-        for _ in range(210):
+        for _ in range(180):
             if not state["running"]:
                 return
             time.sleep(1)
@@ -105,7 +106,7 @@ HTML = """
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Digital Amhara Bot (ፈጣን + 3 ኮርስ + PDF)</title>
+<title>Digital Amhara Bot Pro (3 ኮርስ + 3 PDF)</title>
 <style>
   * { box-sizing: border-box; }
   body { font-family: system-ui, -apple-system, sans-serif; background: #f4f6f9; margin: 0; padding: 12px; color: #222; }
@@ -134,12 +135,12 @@ HTML = """
   .btn-view { background: #1a73e8; }
   .btn-dl { background: #188038; }
   .btn-open { background: #d97706; }
-  #logs { margin-top: 12px; background: #111; color: #0f0; padding: 10px; border-radius: 8px; font-family: monospace; font-size: 11.5px; height: 260px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
+  #logs { margin-top: 12px; background: #111; color: #0f0; padding: 10px; border-radius: 8px; font-family: monospace; font-size: 11.5px; height: 270px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
 </style>
 </head>
 <body>
 <div class="card">
-  <h2>🤖 Digital Amhara Bot (ፈጣን + 3 ኮርስ + PDF)</h2>
+  <h2>🤖 Digital Amhara Bot Pro (3 ኮርስ + 3 PDF)</h2>
   <div id="run-badge">⚪ ዝግጁ ነው (Browser ብትዘጋም ስራው አይቆምም!)</div>
   <button class="btn-test" onclick="testConn()">🔍 ግንኙነት ፈትሽ (Test Connection)</button>
 
@@ -168,7 +169,7 @@ HTML = """
   <button class="btn-reset" onclick="resetSession()">🔄 አዲስ ሰው (Email/Pass እና ሰርተፍኬት አጽዳ — API Keys ይቆያሉ)</button>
 
   <div id="certs-box">
-    <h3>🎓 የተገኙ ሰርተፍኬቶች (እይ / አውርድ)</h3>
+    <h3>🎓 የተገኙ ሰርተፍኬቶች (<span id="cert-count">0</span>)</h3>
     <div id="certs-list"></div>
   </div>
 
@@ -285,6 +286,7 @@ async function fetchLogs() {
       lastCertJson = curCertJson;
       if (data.certs && data.certs.length > 0) {
         cbox.style.display = 'block';
+        document.getElementById('cert-count').textContent = data.certs.length;
         clist.innerHTML = data.certs.map(c => {
           if (c.is_pdf) {
             return `<div class="cert-item">
@@ -329,6 +331,33 @@ fetchLogs();
 </body>
 </html>
 """
+
+def clean_link_title(link_el):
+    if not link_el:
+        return ""
+    clone = BeautifulSoup(str(link_el), "html.parser")
+    for hidden in clone.select(".accesshide, .sr-only"):
+        hidden.decompose()
+    return clone.get_text(" ", strip=True)
+
+def norm_name(text):
+    t = (text or "").lower()
+    t = re.sub(r"\bquiz\b$", "", t).strip()
+    t = re.sub(r"[^a-z0-9]+", "", t)
+    return t
+
+def names_match(quiz_title, prereq_name):
+    a = norm_name(quiz_title)
+    b = norm_name(prereq_name)
+    if not a or not b:
+        return False
+    if a == b or a in b or b in a:
+        return True
+    nums_a = re.findall(r"\d+", a)
+    nums_b = re.findall(r"\d+", b)
+    if nums_a and nums_b and nums_a != nums_b:
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.80
 
 def is_cert_url(url):
     u = (url or "").lower()
@@ -396,10 +425,27 @@ def extract_sesskey(html_text):
     m = re.search(r'sesskey=([a-zA-Z0-9_-]+)', html_text or "")
     return m.group(1) if m else ""
 
-def norm_name(text):
-    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+def build_safe_form_data(form, include_submit=True):
+    data = {}
+    submit_added = False
+    for inp in form.find_all(["input", "button"]):
+        name = inp.get("name")
+        if not name:
+            continue
+        nl = name.lower()
+        if "cancel" in nl or "previous" in nl:
+            continue
+        itype = (inp.get("type") or "").lower()
+        if itype == "hidden":
+            data[name] = inp.get("value", "")
+        elif itype == "checkbox":
+            data[name] = inp.get("value", "1")
+        elif itype == "submit" and include_submit and not submit_added:
+            data[name] = inp.get("value") or inp.get_text(strip=True) or "1"
+            submit_added = True
+    return data
 
-def ask_gemini(g_sess, keys, key_state, prompt):
+def ask_gemini(g_sess, keys, key_state, prompt, temperature=0.1):
     models = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
     total_keys = len(keys)
     for _ in range(total_keys):
@@ -416,7 +462,7 @@ def ask_gemini(g_sess, keys, key_state, prompt):
             try:
                 r = g_sess.post(url, json={
                     "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.1}
+                    "generationConfig": {"temperature": temperature}
                 }, timeout=25)
                 if r.status_code == 404:
                     key_state["model_idx"] = (model_idx + 1) % len(models)
@@ -492,7 +538,43 @@ def find_user_courses(s, manual_courses, sesskey=""):
                         found.append(f"https://digitalamhara.et/dl/course/view.php?id={cid}")
         except Exception:
             pass
+
+    def _cid_num(u):
+        m = re.search(r"id=(\d+)", u)
+        return int(m.group(1)) if m else 999
+    found.sort(key=_cid_num)
     return found
+
+def fetch_course_grades_map(s, course_url):
+    grades = {}
+    m = re.search(r"id=(\d+)", course_url)
+    if not m:
+        return grades
+    cid = m.group(1)
+    try:
+        r = s.get(f"https://digitalamhara.et/dl/grade/report/user/index.php?id={cid}", timeout=20, verify=False)
+        soup = BeautifulSoup(r.text, "html.parser")
+        for tr in soup.select("table.user-grade tr"):
+            link = tr.select_one("a[href*='/mod/quiz/']")
+            if not link:
+                continue
+            href = urljoin(r.url, link["href"]).split("#")[0]
+            pct_cell = tr.select_one("td.column-percentage")
+            if pct_cell:
+                pm = re.search(r"(\d+(?:\.\d+)?)\s*%", pct_cell.get_text(" ", strip=True))
+                if pm:
+                    grades[href] = float(pm.group(1))
+                    continue
+            g_cell = tr.select_one("td.column-grade")
+            r_cell = tr.select_one("td.column-range")
+            if g_cell and r_cell:
+                gm = re.search(r"(\d+(?:\.\d+)?)", g_cell.get_text(" ", strip=True))
+                rm = re.findall(r"(\d+(?:\.\d+)?)", r_cell.get_text(" ", strip=True))
+                if gm and rm and float(rm[-1]) > 0:
+                    grades[href] = (float(gm.group(1)) / float(rm[-1])) * 100.0
+    except Exception:
+        pass
+    return grades
 
 def try_manual_mark_done(s, act, sesskey):
     btn = act.select_one("button[data-action='toggle-manual-completion']")
@@ -527,20 +609,16 @@ def complete_feedback_activity(s, url):
         form = fsoup.find("form", action=re.compile(r"complete\.php"))
         if not form:
             return
-        data = {}
+        data = build_safe_form_data(form, include_submit=True)
         for inp in form.find_all("input"):
             name = inp.get("name")
-            if not name:
+            if not name or "cancel" in name.lower():
                 continue
             itype = (inp.get("type") or "").lower()
-            if itype == "hidden":
-                data[name] = inp.get("value", "")
-            elif itype in ("radio", "checkbox"):
+            if itype == "radio":
                 data[name] = inp.get("value", "1")
             elif itype == "text":
                 data[name] = "Very good course"
-            elif itype == "submit" and "cancel" not in name.lower():
-                data[name] = inp.get("value", "Submit")
         for ta in form.find_all("textarea"):
             if ta.get("name"):
                 data[ta["name"]] = "Very helpful and informative course."
@@ -595,11 +673,7 @@ def claim_course_cert(s, username, course_label, cert_url):
             if any(bad in action.lower() for bad in ["logout", "search", "login"]):
                 continue
             method = (form.get("method") or "post").lower()
-            fdata = {}
-            for inp in form.find_all(["input", "button"]):
-                name = inp.get("name")
-                if name:
-                    fdata[name] = inp.get("value", "")
+            fdata = build_safe_form_data(form, include_submit=True)
             if not fdata:
                 continue
             pr = s.get(action, params=fdata, timeout=30, verify=False) if method == "get" else s.post(action, data=fdata, timeout=30, verify=False)
@@ -626,7 +700,7 @@ def claim_course_cert(s, username, course_label, cert_url):
                     save_pdf_cert(username, course_label, pr.content)
                     return True
 
-        log(f"⚠️ [{course_label}] ሰርተፍኬቱ ገና አልተከፈተም (ምናልባት የFinal Assessment ነጥብ አልሞላም)።")
+        log(f"⚠️ [{course_label}] ሰርተፍኬቱ ገና አልተከፈተም (ቅድመ-ሁኔታ ገና አልተሟላም)።")
         return False
     except Exception as e:
         log(f"❌ [{course_label}] ሰርተፍኬት ማውረድ ስህተት: {e}")
@@ -665,12 +739,12 @@ def get_quiz_grade_status(html_text):
     comp = soup.select_one(".activity-information, .automatic-completion-conditions")
     comp_txt = comp.get_text(" ", strip=True) if comp else ""
 
-    if "Failed:" in comp_txt or "Failed: Receive a passing grade" in html_text:
-        return False, "failed_badge"
-    if "Done: Receive a passing grade" in comp_txt or "Done: Receive a passing grade" in html_text:
-        return True, "passed_badge"
     if "No more attempts are allowed" in html_text:
-        return True, "no_attempts_left"
+        return True, "no_attempts_left", 100.0
+    if "Failed:" in comp_txt or "Failed: Receive a passing grade" in html_text:
+        return False, "failed_badge", 0.0
+    if "Done: Receive a passing grade" in comp_txt or "Done: Receive a passing grade" in html_text:
+        return True, "passed_badge", 100.0
 
     grade_area = soup.select_one("#feedback, .quizgradefeedback, .quizattemptsummary")
     gtxt = grade_area.get_text(" ", strip=True) if grade_area else soup.get_text(" ", strip=True)
@@ -679,18 +753,46 @@ def get_quiz_grade_status(html_text):
         got, total = float(m.group(1)), float(m.group(2))
         if total > 0:
             pct = (got / total) * 100.0
-            if pct >= 80.0:
-                return True, f"{pct:.0f}%"
-            return False, f"{pct:.0f}%"
+            return (pct >= 80.0), f"{pct:.0f}%", pct
+
+    table = soup.select_one("table.quizattemptsummary")
+    if table:
+        headers = [th.get_text(" ", strip=True) for th in table.select("thead th")]
+        max_total = None
+        grade_col = None
+        for idx, h in enumerate(headers):
+            hm = re.search(r"(?:Grade|Marks)\s*/\s*(\d+(?:\.\d+)?)", h, re.I)
+            if hm:
+                grade_col = idx
+                max_total = float(hm.group(1))
+                break
+        if grade_col is not None and max_total and max_total > 0:
+            best_pct = -1.0
+            for tr in table.select("tbody tr"):
+                tds = tr.find_all(["td", "th"])
+                if grade_col < len(tds):
+                    gm = re.search(r"(\d+(?:\.\d+)?)", tds[grade_col].get_text(" ", strip=True))
+                    if gm:
+                        p = (float(gm.group(1)) / max_total) * 100.0
+                        if p > best_pct:
+                            best_pct = p
+            if best_pct >= 0:
+                return (best_pct >= 80.0), f"{best_pct:.0f}%", best_pct
 
     if "To do: Receive a passing grade" in comp_txt or "To do: Receive a grade" in comp_txt:
-        return False, "todo_badge"
+        return False, "todo_badge", 0.0
 
-    return None, "unknown"
+    return None, "no_grade_yet", None
 
 def extract_option_label(inp_el):
     row = inp_el.find_parent("div", class_=re.compile(r"\br[01]\b"))
     if row:
+        clone = BeautifulSoup(str(row), "html.parser")
+        for x in clone.select(".answernumber, .accesshide, .sr-only, i, svg"):
+            x.decompose()
+        txt = clone.get_text(" ", strip=True)
+        if txt:
+            return txt
         return row.get_text(" ", strip=True)
     inp_id = inp_el.get("id")
     if inp_id:
@@ -702,60 +804,183 @@ def extract_option_label(inp_el):
     p = inp_el.find_parent("label") or inp_el.find_parent("div")
     return p.get_text(" ", strip=True) if p else ""
 
-def answer_mc_questions_fast(g_sess, keys, key_state, mc_items, post_data, course_label, retry_mode=False):
+def learn_from_review_html(html_text, quiz_memory):
+    if not html_text:
+        return
+    soup = BeautifulSoup(html_text, "html.parser")
+    for q in soup.select(".que"):
+        qtext_el = q.select_one(".qtext")
+        if not qtext_el:
+            continue
+        q_key = norm_name(qtext_el.get_text(" ", strip=True))[:180]
+        if not q_key:
+            continue
+        entry = quiz_memory.setdefault(q_key, {"correct": [], "wrong": [], "rightanswer": ""})
+        q_classes = set(q.get("class") or [])
+
+        ra_el = q.select_one(".rightanswer")
+        if ra_el:
+            ra_txt = ra_el.get_text(" ", strip=True)
+            ra_txt = re.sub(r"^The correct answers?\s+(?:is|are)\s*:\s*", "", ra_txt, flags=re.I).strip()
+            if ra_txt:
+                entry["rightanswer"] = ra_txt
+
+        checked_labels = []
+        for inp in q.select(".answer input[type='radio'], .answer input[type='checkbox']"):
+            if inp.has_attr("checked"):
+                lbl = extract_option_label(inp)
+                if lbl:
+                    checked_labels.append(lbl)
+
+        if "correct" in q_classes and "incorrect" not in q_classes and "partiallycorrect" not in q_classes:
+            if checked_labels:
+                entry["correct"] = checked_labels
+        elif "incorrect" in q_classes or "partiallycorrect" in q_classes:
+            for lbl in checked_labels:
+                if lbl not in entry["wrong"]:
+                    entry["wrong"].append(lbl)
+
+def learn_from_quiz_view(s, view_html, base_url, quiz_memory):
+    soup = BeautifulSoup(view_html, "html.parser")
+    review_links = soup.find_all("a", href=re.compile(r"review\.php\?attempt="))
+    if not review_links:
+        return
+    last_rev = urljoin(base_url, review_links[-1]["href"])
+    try:
+        rr = s.get(last_rev, timeout=20, verify=False)
+        learn_from_review_html(rr.text, quiz_memory)
+    except Exception:
+        pass
+
+def match_saved_option_indices(opt_texts, saved_labels):
+    picks = []
+    for sl in saved_labels:
+        sn = norm_name(sl)
+        if not sn:
+            continue
+        best_i = -1
+        best_score = 0.0
+        for idx, ot in enumerate(opt_texts):
+            on = norm_name(ot)
+            if not on:
+                continue
+            if sn == on or sn in on or on in sn:
+                best_i = idx
+                best_score = 1.0
+                break
+            sc = difflib.SequenceMatcher(None, sn, on).ratio()
+            if sc > best_score:
+                best_score = sc
+                best_i = idx
+        if best_i >= 0 and best_score >= 0.85 and best_i not in picks:
+            picks.append(best_i)
+    return picks
+
+def answer_mc_questions_fast(g_sess, keys, key_state, mc_items, post_data, course_label, quiz_memory, retry_mode=False):
     if not mc_items:
         return True
 
-    delay = 0.35 if len(keys) > 1 else 0.85
-
-    if len(mc_items) >= 2:
-        blocks = []
-        for idx, item in enumerate(mc_items, start=1):
-            mode_txt = "MULTIPLE answers possible (comma-separated numbers)" if item["is_multi"] else "SINGLE best answer number"
-            blocks.append(f"Q{idx} [{mode_txt}]: {item['qtext']}\n" + "\n".join(item["opts"]))
-        extra = "Think very carefully to achieve 100% accuracy. " if retry_mode else ""
-        prompt = (
-            f"You are an expert Digital Literacy tutor. {extra}"
-            f"Answer EVERY question below accurately. Reply ONLY with a JSON object mapping each question key "
-            f"(like \"Q1\", \"Q2\") to the correct 1-based option number (or list of numbers for multi-select). "
-            f"Example: {{\"Q1\": 2, \"Q2\": [1, 3]}}\n\n" + "\n\n".join(blocks)
-        )
-        log(f"⚡ [{course_label}] {len(mc_items)} ጥያቄዎችን በአንድ ጊዜ እየመለሰ ነው...")
-        ans = ask_gemini(g_sess, keys, key_state, prompt)
-        if not ans:
-            state["running"] = False
-            return False
-        parsed = None
-        try:
-            jm = re.search(r"\{[\s\S]*\}", ans)
-            if jm:
-                parsed = json.loads(jm.group(0))
-        except Exception:
-            parsed = None
-
-        if isinstance(parsed, dict) and len(parsed) >= len(mc_items):
-            for idx, item in enumerate(mc_items, start=1):
-                val = parsed.get(f"Q{idx}", parsed.get(str(idx), 1))
-                nums = [int(n) - 1 for n in re.findall(r"\d+", str(val))] or [0]
+    need_ai = []
+    for item in mc_items:
+        q_key = norm_name(item["qtext"])[:180]
+        mem = quiz_memory.get(q_key, {})
+        if mem.get("correct"):
+            picks = match_saved_option_indices(item["raw_opts"], mem["correct"])
+            if picks:
                 if not item["is_multi"]:
-                    nums = [nums[0]]
-                for pick in nums:
-                    if 0 <= pick < len(item["inputs"]):
-                        post_data[item["inputs"][pick]["name"]] = item["inputs"][pick].get("value", "1")
-            time.sleep(delay)
+                    picks = [picks[0]]
+                for pick in picks:
+                    post_data[item["inputs"][pick]["name"]] = item["inputs"][pick].get("value", "1")
+                continue
+        if mem.get("rightanswer") and not item["is_multi"]:
+            picks = match_saved_option_indices(item["raw_opts"], [mem["rightanswer"]])
+            if picks:
+                pick = picks[0]
+                post_data[item["inputs"][pick]["name"]] = item["inputs"][pick].get("value", "1")
+                continue
+        item["mem"] = mem
+        need_ai.append(item)
+
+    if not need_ai:
+        log(f"⚡ [{course_label}] ቀድሞ ከReview የተማሩት {len(mc_items)} ጥያቄዎች በ100% ተሞሉ!")
+        return True
+
+    delay = 0.25 if len(keys) > 1 else 0.65
+    temp = 0.25 if retry_mode else 0.1
+
+    if len(need_ai) >= 2:
+        all_ok = True
+        for b_start in range(0, len(need_ai), 6):
+            if not state["running"]:
+                return False
+            batch = need_ai[b_start:b_start + 6]
+            blocks = []
+            for idx, item in enumerate(batch, start=1):
+                mode_txt = "MULTIPLE answers possible (array of numbers)" if item["is_multi"] else "SINGLE best answer number"
+                mem = item.get("mem") or {}
+                hint_parts = []
+                if mem.get("rightanswer"):
+                    hint_parts.append(f"Official hint: {mem['rightanswer']}")
+                if mem.get("wrong"):
+                    hint_parts.append(f"PREVIOUSLY TRIED AND MARKED WRONG (DO NOT PICK THESE): {'; '.join(mem['wrong'])}")
+                hint_line = ("\n" + "\n".join(hint_parts)) if hint_parts else ""
+                blocks.append(f"Q{idx} [{mode_txt}]: {item['qtext']}{hint_line}\n" + "\n".join(item["opts"]))
+
+            prompt = (
+                f"You are a 100%-accurate Digital Literacy, Computer Science, and Python tutor. "
+                f"Carefully analyze EVERY question below and choose the exact correct option(s). "
+                f"NEVER pick any option marked as PREVIOUSLY TRIED AND MARKED WRONG. "
+                f"Reply ONLY with a valid JSON object mapping each question key (\"Q1\", \"Q2\", ...) "
+                f"to the 1-based option number (or list of numbers for multi-select). "
+                f"Example: {{\"Q1\": 2, \"Q2\": [1, 3]}}\n\n" + "\n\n".join(blocks)
+            )
+            log(f"⚡ [{course_label}] {len(batch)} ጥያቄዎችን በአንድ ጊዜ እየመለሰ ነው...")
+            ans = ask_gemini(g_sess, keys, key_state, prompt, temperature=temp)
+            if not ans:
+                state["running"] = False
+                return False
+            parsed = None
+            try:
+                jm = re.search(r"\{[\s\S]*\}", ans)
+                if jm:
+                    parsed = json.loads(jm.group(0))
+            except Exception:
+                parsed = None
+
+            if isinstance(parsed, dict) and len(parsed) >= len(batch):
+                for idx, item in enumerate(batch, start=1):
+                    val = parsed.get(f"Q{idx}", parsed.get(str(idx), 1))
+                    nums = [int(n) - 1 for n in re.findall(r"\d+", str(val))] or [0]
+                    if not item["is_multi"]:
+                        nums = [nums[0]]
+                    for pick in nums:
+                        if 0 <= pick < len(item["inputs"]):
+                            post_data[item["inputs"][pick]["name"]] = item["inputs"][pick].get("value", "1")
+                time.sleep(delay)
+            else:
+                all_ok = False
+                break
+        if all_ok:
             return True
 
-    for item in mc_items:
+    for item in need_ai:
         if not state["running"]:
             return False
-        extra = "Think carefully and verify your answer before replying. " if retry_mode else ""
+        mem = item.get("mem") or {}
+        hint_parts = []
+        if mem.get("rightanswer"):
+            hint_parts.append(f"Official hint: {mem['rightanswer']}")
+        if mem.get("wrong"):
+            hint_parts.append(f"PREVIOUSLY TRIED AND MARKED WRONG (DO NOT PICK): {'; '.join(mem['wrong'])}")
+        hint_line = ("\n" + "\n".join(hint_parts)) if hint_parts else ""
         prompt = (
-            f"You are an expert Digital Literacy tutor. {extra}"
+            f"You are a 100%-accurate Digital Literacy and IT tutor. "
             f"Pick the exact correct option number{'(s) separated by commas' if item['is_multi'] else ''}. "
+            f"NEVER pick any option listed as WRONG.{hint_line}\n"
             f"Reply ONLY with the number(s).\n\nQuestion:\n{item['qtext']}\n\nOptions:\n" + "\n".join(item["opts"])
         )
-        log(f"🤖 [{course_label}] ጥያቄ: {item['qtext'][:40]}...")
-        ans = ask_gemini(g_sess, keys, key_state, prompt)
+        log(f"🤖 [{course_label}] ጥያቄ: {item['qtext'][:42]}...")
+        ans = ask_gemini(g_sess, keys, key_state, prompt, temperature=temp)
         if not ans:
             state["running"] = False
             return False
@@ -768,16 +993,21 @@ def answer_mc_questions_fast(g_sess, keys, key_state, mc_items, post_data, cours
         time.sleep(delay)
     return True
 
-def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, force_retry=False):
+def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, quiz_memory, force_retry=False):
     qr = s.get(href, timeout=25, verify=False)
-    passed, grade_info = get_quiz_grade_status(qr.text)
+    passed, grade_info, pct = get_quiz_grade_status(qr.text)
 
-    if grade_info == "100%" or (passed is True and not force_retry):
-        log(f"✅ [{course_label}] ቀድሞ ታልፏል ({grade_info}): {title}")
-        return True
     if grade_info == "no_attempts_left":
         log(f"ℹ️ [{course_label}] ተጨማሪ ሙከራ የለውም: {title}")
-        return True
+        return True, 100.0
+    if pct is not None and pct >= 99.5:
+        log(f"✅ [{course_label}] 100% አልፏል: {title}")
+        return True, pct
+    if passed is True and not force_retry:
+        log(f"✅ [{course_label}] ቀድሞ ታልፏል ({grade_info}): {title}")
+        return True, pct or 85.0
+
+    learn_from_quiz_view(s, qr.text, qr.url, quiz_memory)
 
     qsoup = BeautifulSoup(qr.text, "html.parser")
     ar = None
@@ -788,21 +1018,26 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, force_retr
     else:
         form = qsoup.find("form", action=re.compile(r"startattempt\.php"))
         if not form:
-            return True
-        fdata = {i["name"]: i.get("value", "") for i in form.find_all(["input", "button"]) if i.get("name")}
+            log(f"ℹ️ [{course_label}] መጀመሪያ ቁልፍ የለውም: {title}")
+            return True, pct or 0.0
+        fdata = build_safe_form_data(form, include_submit=True)
         ar = s.post(urljoin(qr.url, form["action"]), data=fdata, timeout=25, verify=False)
 
     if ar and "startattempt.php" in ar.url:
         psoup = BeautifulSoup(ar.text, "html.parser")
         pform = psoup.find("form", action=re.compile(r"startattempt\.php"))
         if pform:
-            pdata = {i["name"]: i.get("value", "") for i in pform.find_all(["input", "button"]) if i.get("name")}
+            pdata = build_safe_form_data(pform, include_submit=True)
             pdata["preflightcheck"] = "1"
             ar = s.post(urljoin(ar.url, pform["action"]), data=pdata, timeout=25, verify=False)
 
-    delay = 0.35 if len(keys) > 1 else 0.85
+    if not ar or ("attempt.php" not in ar.url and "summary.php" not in ar.url):
+        log(f"⚠️ [{course_label}] Quiz መጀመር አልተቻለም ({title}) — URL: {ar.url if ar else 'None'}")
+        return False, pct or 0.0
+
+    delay = 0.25 if len(keys) > 1 else 0.65
     page_guard = 0
-    while state["running"] and ar and "attempt.php" in ar.url and page_guard < 80:
+    while state["running"] and ar and "attempt.php" in ar.url and page_guard < 100:
         page_guard += 1
         asoup = BeautifulSoup(ar.text, "html.parser")
         aform = asoup.find("form", id="responseform")
@@ -815,6 +1050,9 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, force_retr
             name = inp.get("name")
             if not name:
                 continue
+            nl = name.lower()
+            if "cancel" in nl or "previous" in nl:
+                continue
             itype = (inp.get("type") or "").lower()
             if itype == "hidden":
                 post_data[name] = inp.get("value", "")
@@ -824,7 +1062,7 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, force_retr
         mc_items = []
         for q in asoup.select(".que"):
             if not state["running"]:
-                return False
+                return False, 0.0
             qtext_el = q.select_one(".qtext")
             if not qtext_el:
                 continue
@@ -833,11 +1071,13 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, force_retr
             inputs = [i for i in q.select(".answer input[type='radio'], .answer input[type='checkbox']") if i.get("value") != "-1"]
             if inputs:
                 is_multi = inputs[0].get("type") == "checkbox"
-                opts = [f"{idx+1}. {extract_option_label(inp_el)}" for idx, inp_el in enumerate(inputs)]
+                raw_opts = [extract_option_label(inp_el) for inp_el in inputs]
+                opts = [f"{idx+1}. {lbl}" for idx, lbl in enumerate(raw_opts)]
                 mc_items.append({
                     "qtext": qtext,
                     "inputs": inputs,
                     "is_multi": is_multi,
+                    "raw_opts": raw_opts,
                     "opts": opts
                 })
                 continue
@@ -854,7 +1094,7 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, force_retr
                     ans = ask_gemini(g_sess, keys, key_state, prompt)
                     if not ans:
                         state["running"] = False
-                        return False
+                        return False, 0.0
                     m = re.search(r"\d+", ans)
                     pick = int(m.group()) - 1 if m else 0
                     if 0 <= pick < len(opts):
@@ -871,14 +1111,16 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, force_retr
                 ans = ask_gemini(g_sess, keys, key_state, prompt)
                 if not ans:
                     state["running"] = False
-                    return False
+                    return False, 0.0
                 post_data[ti["name"]] = ans.strip()[:300]
                 time.sleep(delay)
 
         if mc_items:
-            ok_mc = answer_mc_questions_fast(g_sess, keys, key_state, mc_items, post_data, course_label, retry_mode=force_retry)
+            ok_mc = answer_mc_questions_fast(
+                g_sess, keys, key_state, mc_items, post_data, course_label, quiz_memory, retry_mode=force_retry
+            )
             if not ok_mc:
-                return False
+                return False, 0.0
 
         post_data["next"] = next_val
         ar = s.post(urljoin(ar.url, aform["action"]), data=post_data, timeout=25, verify=False)
@@ -887,32 +1129,42 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, force_retr
         ssoup = BeautifulSoup(ar.text, "html.parser")
         sform = ssoup.find("form", action=re.compile(r"processattempt\.php"))
         if sform:
-            sdata = {i["name"]: i.get("value", "") for i in sform.find_all(["input", "button"]) if i.get("name")}
+            sdata = build_safe_form_data(sform, include_submit=False)
             sdata["finishattempt"] = "1"
-            s.post(urljoin(ar.url, sform["action"]), data=sdata, timeout=25, verify=False)
+            sub_r = s.post(urljoin(ar.url, sform["action"]), data=sdata, timeout=25, verify=False)
             log(f"📤 [{course_label}] Quiz ተልኳል: {title}")
+            if sub_r and "review.php" in sub_r.url:
+                learn_from_review_html(sub_r.text, quiz_memory)
 
     check_r = s.get(href, timeout=25, verify=False)
-    passed_after, info_after = get_quiz_grade_status(check_r.text)
+    learn_from_quiz_view(s, check_r.text, check_r.url, quiz_memory)
+    passed_after, info_after, pct_after = get_quiz_grade_status(check_r.text)
     if passed_after is False:
-        log(f"⚠️ [{course_label}] '{title}' ውጤት ({info_after}) ገና አልሞላም፤ ዳግም ይሞከራል...")
-        return False
+        log(f"⚠️ [{course_label}] '{title}' ውጤት ({info_after}) ገና አልሞላም፤ ከReview ተምሮ ዳግም ይሞከራል...")
+        return False, pct_after or 0.0
     log(f"✅ [{course_label}] '{title}' ተጠናቋል ({info_after})!")
-    return True
+    return True, pct_after if pct_after is not None else 85.0
 
 def extract_locked_prereqs(soup):
     prereqs = []
     for box in soup.select(".availabilityinfo, .isrestricted"):
-        txt = box.get_text(" ", strip=True)
-        for m in re.finditer(r"(?:score in|activity|complete)\s+([A-Za-z0-9][^.,;\n]+)", txt, re.I):
-            name = m.group(1).strip()
-            if name and len(name) > 3:
-                prereqs.append(name)
         for strong in box.find_all(["strong", "b"]):
             st = strong.get_text(" ", strip=True)
-            if st and len(st) > 3:
+            if st and len(st) > 3 and not re.match(r"^not available", st, re.I):
                 prereqs.append(st)
-    return list(dict.fromkeys(prereqs))
+        txt = box.get_text(" ", strip=True)
+        for m in re.finditer(r"(?:score in|activity|complete)\s+([A-Za-z0-9][^.,;\n]+)", txt, re.I):
+            name = re.sub(r"\s*show more.*$", "", m.group(1), flags=re.I).strip()
+            if name and len(name) > 3:
+                prereqs.append(name)
+    unique = []
+    seen_n = set()
+    for p in prereqs:
+        pn = norm_name(p)
+        if pn and pn not in seen_n:
+            seen_n.add(pn)
+            unique.append(p)
+    return unique
 
 def get_section_title(act):
     sec = act.find_parent(["li", "div"], class_=re.compile(r"section"))
@@ -925,13 +1177,17 @@ def process_single_course(s, g_sess, username, course_url, course_num, total_cou
     course_label = f"Course {course_num}"
     log(f"📘 [{username}] ኮርስ {course_num}/{total_courses} እየተከፈተ ነው...")
     set_step(f"ኮርስ {course_num}/{total_courses}")
+
+    grades_map = fetch_course_grades_map(s, course_url)
+
     passed_quizzes = set()
     quiz_tries = {}
+    quiz_memories = {}
     visited_urls = set()
     c_title_set = False
     cert_downloaded = False
 
-    for _round in range(150):
+    for _round in range(200):
         if not state["running"]:
             break
         r = s.get(course_url, timeout=25, verify=False)
@@ -940,12 +1196,11 @@ def process_single_course(s, g_sess, username, course_url, course_num, total_cou
         if not c_title_set:
             h1 = soup.find("h1")
             if h1 and h1.get_text(strip=True):
-                course_label = h1.get_text(" ", strip=True)[:32]
+                course_label = h1.get_text(" ", strip=True)[:34]
             c_title_set = True
             set_step(f"{course_num}/{total_courses}: {course_label}")
 
         locked_prereqs = extract_locked_prereqs(soup)
-        locked_norms = [norm_name(p) for p in locked_prereqs]
 
         activities = soup.select("li.activity, .activity-item")
         reading_batch = []
@@ -963,8 +1218,8 @@ def process_single_course(s, g_sess, username, course_url, course_num, total_cou
             link = act.select_one("a.aalink, .activityname a, .activityinstance a")
             if not link or not link.get("href"):
                 continue
-            href = urljoin(course_url, link["href"])
-            title = link.get_text(" ", strip=True)[:50]
+            href = urljoin(course_url, link["href"]).split("#")[0]
+            title = clean_link_title(link)[:60]
             sec_title = get_section_title(act)
 
             if is_cert_activity(act, href, title, sec_title):
@@ -983,14 +1238,22 @@ def process_single_course(s, g_sess, username, course_url, course_num, total_cou
             if href not in visited_urls and not is_activity_done(act):
                 reading_batch.append((href, title))
 
+        if cert_urls and not cert_downloaded and state["running"]:
+            for c_idx_u, cu in enumerate(cert_urls):
+                lbl = course_label if c_idx_u == 0 else f"{course_label}_{c_idx_u+1}"
+                if claim_course_cert(s, username, lbl, cu):
+                    cert_downloaded = True
+            if cert_downloaded and not locked_prereqs:
+                log(f"⚡ [{course_label}] ሰርተፍኬቱ ቀድሞ ዝግጁ ነበር — ወዲያውኑ ወርዷል!")
+                break
+
         if reading_batch and state["running"]:
             log(f"📚 [{course_label}] {len(reading_batch)} ትምህርቶችን በፍጥነት እያነበበ ነው...")
             def _read_one(item):
                 if not state["running"]:
                     return
-                u, _t = item
-                complete_book_or_page(s, u)
-            with ThreadPoolExecutor(max_workers=6) as ex:
+                complete_book_or_page(s, item[0])
+            with ThreadPoolExecutor(max_workers=8) as ex:
                 list(ex.map(_read_one, reading_batch))
             for u, _t in reading_batch:
                 visited_urls.add(u)
@@ -1004,35 +1267,53 @@ def process_single_course(s, g_sess, username, course_url, course_num, total_cou
             visited_urls.add(f_url)
             did_something = True
 
-        for q_href, q_title, _act in unlocked_quizzes:
-            qn = norm_name(q_title)
-            is_blocking = any(qn and (qn in ln or ln in qn) for ln in locked_norms)
-            if is_blocking and q_href in passed_quizzes and quiz_tries.get(q_href, 0) < 4:
-                log(f"🔓 [{course_label}] የተቆለፈ ክፍል ስላለ '{q_title}' ተመልሶ ይሞከራል...")
-                passed_quizzes.discard(q_href)
-
-        quiz_done_this_round = False
+        blocking_quizzes = []
+        normal_quizzes = []
         for q_href, q_title, q_act in unlocked_quizzes:
+            is_blocking = any(names_match(q_title, lp) for lp in locked_prereqs)
+            if is_blocking:
+                if q_href in passed_quizzes and quiz_tries.get(q_href, 0) < 6:
+                    passed_quizzes.discard(q_href)
+                blocking_quizzes.append((q_href, q_title, q_act, True))
+            else:
+                normal_quizzes.append((q_href, q_title, q_act, False))
+
+        ordered_quizzes = blocking_quizzes + normal_quizzes
+        quiz_done_this_round = False
+
+        for q_href, q_title, q_act, is_blocking in ordered_quizzes:
             if not state["running"]:
                 break
             if q_href in passed_quizzes:
                 continue
-            qn = norm_name(q_title)
-            is_blocking = any(qn and (qn in ln or ln in qn) for ln in locked_norms)
 
-            if is_activity_done(q_act) and not is_blocking:
+            prev_pct = grades_map.get(q_href)
+            if not is_blocking and prev_pct is not None and prev_pct >= 85.0:
+                passed_quizzes.add(q_href)
+                continue
+            if not is_blocking and is_activity_done(q_act):
                 passed_quizzes.add(q_href)
                 continue
 
+            max_tries = 6 if is_blocking else 4
             tries = quiz_tries.get(q_href, 0)
-            if tries >= 4:
+            if tries >= max_tries:
                 passed_quizzes.add(q_href)
                 continue
 
             quiz_tries[q_href] = tries + 1
-            log(f"📝 [{course_label}] Quiz (ሙከራ {tries+1}): {q_title}")
+            q_mem = quiz_memories.setdefault(q_href, {})
+            tag = "🔓 [ቁልፍ ከፋች] " if is_blocking else ""
+            log(f"📝 [{course_label}] {tag}Quiz (ሙከራ {tries+1}/{max_tries}): {q_title}")
             set_step(f"{course_label} • {q_title[:24]}")
-            ok = solve_quiz(s, g_sess, q_href, q_title, course_label, keys, key_state, force_retry=(tries > 0 or is_blocking))
+
+            ok, new_pct = solve_quiz(
+                s, g_sess, q_href, q_title, course_label, keys, key_state, q_mem,
+                force_retry=(tries > 0 or is_blocking)
+            )
+            if new_pct is not None:
+                grades_map[q_href] = max(grades_map.get(q_href, 0.0), new_pct)
+
             if ok and not is_blocking:
                 passed_quizzes.add(q_href)
             elif ok and is_blocking:
@@ -1040,9 +1321,10 @@ def process_single_course(s, g_sess, username, course_url, course_num, total_cou
                 quiz_done_this_round = True
                 did_something = True
                 break
+
             quiz_done_this_round = True
             did_something = True
-            if "final" in q_title.lower() or locked_prereqs:
+            if is_blocking or "final" in q_title.lower():
                 break
 
         if cert_urls and not cert_downloaded and state["running"]:
@@ -1053,7 +1335,7 @@ def process_single_course(s, g_sess, username, course_url, course_num, total_cou
 
         if not did_something and not quiz_done_this_round:
             if not cert_downloaded and locked_prereqs:
-                log(f"⚠️ [{course_label}] ገና የተቆለፈ ቅድመ-ሁኔታ አለ: {', '.join(locked_prereqs[:3])}")
+                log(f"⚠️ [{course_label}] ገና የተቆለፈ ቅድመ-ሁኔታ አለ: {', '.join(locked_prereqs[:4])}")
             break
 
     if state["running"] and not cert_downloaded:
@@ -1064,8 +1346,8 @@ def process_single_course(s, g_sess, username, course_url, course_num, total_cou
             link = act.select_one("a.aalink, .activityname a, .activityinstance a")
             if not link or not link.get("href"):
                 continue
-            href = urljoin(course_url, link["href"])
-            title = link.get_text(" ", strip=True)
+            href = urljoin(course_url, link["href"]).split("#")[0]
+            title = clean_link_title(link)
             if is_cert_activity(act, href, title, get_section_title(act)):
                 if href not in final_certs:
                     final_certs.append(href)
@@ -1087,7 +1369,7 @@ def run_worker(username, password, manual_courses, keys):
     threading.Thread(target=keep_alive_loop, daemon=True).start()
 
     try:
-        s = make_session(pool_size=12, verify=False)
+        s = make_session(pool_size=14, verify=False)
         g_sess = make_session(pool_size=6, verify=True)
 
         log(f"🔑 [{username}] Login እየተደረገ ነው...")
@@ -1216,7 +1498,7 @@ def start():
             cert_files.clear()
             state["logs"] = [f"🆕 አዲስ ሰው ተቀይሯል ({email})፤ ቦቱ ተጀምሯል..."]
         else:
-            state["logs"] = [f"🚀 [{email}] ቦቱ ተጀምሯል (ያለፈውን መልሶ ይጨርሳል)..."]
+            state["logs"] = [f"🚀 [{email}] ቦቱ ተጀምሯል (ያለፉትን ቁልፎች ከፍቶ ሰርተፍኬት ያወጣል)..."]
 
     save_state_disk()
     threading.Thread(target=run_worker, args=(email, password, d.get("courses", ""), keys), daemon=True).start()
@@ -1250,7 +1532,7 @@ def status():
             "current_user": state["current_user"],
             "current_step": state["current_step"],
             "certs": state["certs"],
-            "logs": state["logs"][-120:]
+            "logs": state["logs"][-150:]
         })
 
 if __name__ == "__main__":
