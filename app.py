@@ -19,10 +19,21 @@ app = Flask(__name__)
 
 CERT_DIR = "/tmp/dl_bot_certs"
 STATE_FILE = "/tmp/dl_bot_state.json"
+QCACHE_FILE = "/tmp/dl_bot_qcache.json"
 os.makedirs(CERT_DIR, exist_ok=True)
 
 cert_files = {}
 state_lock = threading.Lock()
+global_qcache = {}
+
+FAST_MODELS = [
+    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-2.5-flash"
+]
+dead_models = set()
+model_cooldown = {}
 
 state = {
     "running": False,
@@ -33,6 +44,26 @@ state = {
     "certs": [],
     "logs": ["ዝግጁ ነው። Email፣ Password እና Gemini API Key አስገብተህ '▶️ ጀምር' ንካ።"]
 }
+
+def load_qcache():
+    global global_qcache
+    try:
+        if os.path.exists(QCACHE_FILE):
+            with open(QCACHE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                global_qcache = data
+    except Exception:
+        global_qcache = {}
+
+def save_qcache():
+    try:
+        with state_lock:
+            snap = dict(global_qcache)
+        with open(QCACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(snap, f, ensure_ascii=False)
+    except Exception:
+        pass
 
 def save_state_disk():
     try:
@@ -61,6 +92,7 @@ def load_state_disk():
     except Exception:
         pass
 
+load_qcache()
 load_state_disk()
 
 def log(msg):
@@ -74,7 +106,7 @@ def set_step(msg):
     with state_lock:
         state["current_step"] = msg
 
-def make_session(pool_size=14, verify=False):
+def make_session(pool_size=16, verify=False):
     s = requests.Session()
     s.verify = verify
     adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
@@ -106,7 +138,7 @@ HTML = """
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Digital Amhara Bot Pro v2 (3 ኮርስ + 3 PDF)</title>
+<title>Digital Amhara Bot Turbo v3 (ፈጣን + 3 PDF)</title>
 <style>
   * { box-sizing: border-box; }
   body { font-family: system-ui, -apple-system, sans-serif; background: #f4f6f9; margin: 0; padding: 12px; color: #222; }
@@ -140,7 +172,7 @@ HTML = """
 </head>
 <body>
 <div class="card">
-  <h2>🤖 Digital Amhara Bot Pro v2 (3 ኮርስ + 3 PDF)</h2>
+  <h2>⚡ Digital Amhara Bot Turbo v3 (ፈጣን + 3 PDF)</h2>
   <div id="run-badge">⚪ ዝግጁ ነው (Browser ብትዘጋም ስራው አይቆምም!)</div>
   <button class="btn-test" onclick="testConn()">🔍 ግንኙነት ፈትሽ (Test Connection)</button>
 
@@ -451,52 +483,74 @@ def build_safe_form_data(form, include_submit=True):
             submit_added = True
     return data
 
-def ask_gemini(g_sess, keys, key_state, prompt, temperature=0.1, prefer_strong=False):
-    models = (
-        ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
-        if prefer_strong
-        else ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.1-flash-lite"]
-    )
+def get_active_models():
+    now = time.time()
+    ready = [m for m in FAST_MODELS if m not in dead_models and model_cooldown.get(m, 0) <= now]
+    if not ready:
+        alive = [m for m in FAST_MODELS if m not in dead_models] or list(FAST_MODELS)
+        alive.sort(key=lambda m: model_cooldown.get(m, 0))
+        return alive
+    return ready
+
+def ask_gemini(g_sess, keys, key_state, prompt, temperature=0.1):
     total_keys = len(keys)
-    for _ in range(total_keys):
-        idx = key_state["idx"] % total_keys
-        api_key = keys[idx]
-        if total_keys > 1:
-            key_state["idx"] = (idx + 1) % total_keys
-        m_offset = 0
-        for _attempt in range(4):
+    for round_no in range(3):
+        if not state["running"]:
+            return None
+        models_to_try = get_active_models()
+        for model_name in models_to_try:
             if not state["running"]:
                 return None
-            model_name = models[(key_state.get("model_idx", 0) + m_offset) % len(models)]
+            idx = key_state["idx"] % total_keys
+            api_key = keys[idx]
+            if total_keys > 1:
+                key_state["idx"] = (idx + 1) % total_keys
+
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
             try:
                 r = g_sess.post(url, json={
                     "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": temperature}
-                }, timeout=25)
+                    "generationConfig": {"temperature": temperature, "maxOutputTokens": 256}
+                }, timeout=12)
+
                 if r.status_code == 404:
-                    m_offset += 1
-                    key_state["model_idx"] = (key_state.get("model_idx", 0) + 1) % len(models)
+                    dead_models.add(model_name)
+                    continue
+                if r.status_code in (500, 502, 503):
+                    model_cooldown[model_name] = time.time() + 120
+                    log(f"⚡ {model_name} ተጨናንቋል ({r.status_code}) — ወዲያውኑ ወደ ቀጣዩ ፈጣን ሞዴል ተቀየረ!")
                     continue
                 if r.status_code == 429:
                     if total_keys > 1:
-                        log(f"🔄 Key #{idx+1} ሞላ! ወደ ቀጣዩ Key ተቀየረ...")
-                        break
-                    log("⏳ Gemini 10 ሰከንድ እረፍት ጠይቋል...")
-                    time.sleep(10)
+                        log(f"🔄 Key #{idx+1} ሞላ — ወደ ቀጣዩ Key ተቀየረ...")
+                        continue
+                    model_cooldown[model_name] = time.time() + 20
                     continue
-                if r.status_code == 503:
-                    log("⏳ Google ሰርቨር ተጨናንቋል (8 ሰከንድ)...")
-                    time.sleep(8)
-                    continue
+
                 data = r.json()
                 if "error" in data:
-                    log(f"❌ Gemini ስህተት (Key #{idx+1}): {data['error'].get('message')}")
-                    break
-                return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                    err_msg = str(data["error"].get("message", ""))
+                    if "not found" in err_msg.lower():
+                        dead_models.add(model_name)
+                    else:
+                        log(f"⚠️ Gemini ({model_name}): {err_msg[:90]}")
+                    continue
+
+                cands = data.get("candidates") or []
+                if cands and cands[0].get("content", {}).get("parts"):
+                    return cands[0]["content"]["parts"][0].get("text", "").strip()
+            except requests.exceptions.Timeout:
+                model_cooldown[model_name] = time.time() + 120
+                log(f"⚡ {model_name} ዘገየ (>12s) — ወዲያውኑ ወደ ቀጣዩ ፈጣን ሞዴል ተቀየረ!")
+                continue
             except Exception as e:
-                log(f"⚠️ Gemini ግንኙነት ስህተት: {e}")
-                time.sleep(3)
+                log(f"⚠️ ግንኙነት ({model_name}): {str(e)[:80]}")
+                time.sleep(1.5)
+                continue
+
+        if round_no < 2:
+            log("⏳ ሁሉም ሞዴሎች ለጊዜው ተጨናንቀዋል (3 ሰከንድ ጠብቆ ይሞክራል)...")
+            time.sleep(3)
     return None
 
 def find_user_courses(s, manual_courses, sesskey=""):
@@ -557,7 +611,6 @@ def find_user_courses(s, manual_courses, sesskey=""):
     return found
 
 def fetch_course_grades_info(s, course_url):
-    """ከGrades ሰንጠረዥ ሁሉንም Quiz ሊንኮች፣ ስማቸውን እና የአሁን መቶኛ ውጤታቸውን ያወጣል።"""
     grades_map = {}
     grade_quizzes = []
     m = re.search(r"id=(\d+)", course_url)
@@ -657,7 +710,7 @@ def complete_feedback_activity(s, url):
 
 def complete_book_or_page(s, url):
     try:
-        r = s.get(url, timeout=20, verify=False)
+        r = s.get(url, timeout=18, verify=False)
         if "/mod/book/" in url:
             visited = {r.url}
             for _ in range(25):
@@ -671,7 +724,7 @@ def complete_book_or_page(s, url):
                 if next_url in visited:
                     break
                 visited.add(next_url)
-                r = s.get(next_url, timeout=20, verify=False)
+                r = s.get(next_url, timeout=18, verify=False)
     except Exception:
         pass
 
@@ -862,6 +915,7 @@ def learn_from_review_html(html_text, quiz_memory):
     if not html_text:
         return
     soup = BeautifulSoup(html_text, "html.parser")
+    cache_updated = False
     for q in soup.select(".que"):
         qtext_el = q.select_one(".qtext")
         if not qtext_el:
@@ -870,6 +924,7 @@ def learn_from_review_html(html_text, quiz_memory):
         if not q_key:
             continue
         entry = quiz_memory.setdefault(q_key, {"correct": [], "wrong": [], "rightanswer": ""})
+        g_entry = global_qcache.setdefault(q_key, {"correct": [], "wrong": [], "rightanswer": ""})
         q_classes = set(q.get("class") or [])
 
         ra_el = q.select_one(".rightanswer")
@@ -878,6 +933,8 @@ def learn_from_review_html(html_text, quiz_memory):
             ra_txt = re.sub(r"^The correct answers?\s+(?:is|are)\s*:\s*", "", ra_txt, flags=re.I).strip()
             if ra_txt:
                 entry["rightanswer"] = ra_txt
+                g_entry["rightanswer"] = ra_txt
+                cache_updated = True
 
         checked_labels = []
         for inp in q.select(".answer input[type='radio'], .answer input[type='checkbox']"):
@@ -889,10 +946,18 @@ def learn_from_review_html(html_text, quiz_memory):
         if "correct" in q_classes and "incorrect" not in q_classes and "partiallycorrect" not in q_classes:
             if checked_labels:
                 entry["correct"] = checked_labels
+                g_entry["correct"] = checked_labels
+                cache_updated = True
         elif "incorrect" in q_classes or "partiallycorrect" in q_classes:
             for lbl in checked_labels:
                 if lbl not in entry["wrong"]:
                     entry["wrong"].append(lbl)
+                if lbl not in g_entry["wrong"]:
+                    g_entry["wrong"].append(lbl)
+                    cache_updated = True
+
+    if cache_updated:
+        save_qcache()
 
 def learn_from_quiz_view(s, view_html, base_url, quiz_memory):
     soup = BeautifulSoup(view_html, "html.parser")
@@ -932,14 +997,24 @@ def match_saved_option_indices(opt_texts, saved_labels):
             picks.append(best_i)
     return picks
 
+def get_merged_memory(q_key, quiz_memory):
+    g = global_qcache.get(q_key) or {}
+    m = quiz_memory.get(q_key) or {}
+    return {
+        "correct": m.get("correct") or g.get("correct") or [],
+        "rightanswer": m.get("rightanswer") or g.get("rightanswer") or "",
+        "wrong": list(dict.fromkeys((g.get("wrong") or []) + (m.get("wrong") or [])))
+    }
+
 def answer_mc_questions_fast(g_sess, keys, key_state, mc_items, post_data, course_label, quiz_memory, retry_mode=False):
     if not mc_items:
         return True
 
     need_ai = []
+    cached_count = 0
     for item in mc_items:
         q_key = norm_name(item["qtext"])[:180]
-        mem = quiz_memory.get(q_key, {})
+        mem = get_merged_memory(q_key, quiz_memory)
         if mem.get("correct"):
             picks = match_saved_option_indices(item["raw_opts"], mem["correct"])
             if picks:
@@ -947,21 +1022,23 @@ def answer_mc_questions_fast(g_sess, keys, key_state, mc_items, post_data, cours
                     picks = [picks[0]]
                 for pick in picks:
                     post_data[item["inputs"][pick]["name"]] = item["inputs"][pick].get("value", "1")
+                cached_count += 1
                 continue
         if mem.get("rightanswer") and not item["is_multi"]:
             picks = match_saved_option_indices(item["raw_opts"], [mem["rightanswer"]])
             if picks:
                 pick = picks[0]
                 post_data[item["inputs"][pick]["name"]] = item["inputs"][pick].get("value", "1")
+                cached_count += 1
                 continue
         item["mem"] = mem
         need_ai.append(item)
 
     if not need_ai:
-        log(f"⚡ [{course_label}] ቀድሞ ከReview የተማሩት {len(mc_items)} ጥያቄዎች በ100% ተሞሉ!")
+        log(f"⚡ [{course_label}] ቀድሞ ከተቀመጠው መልስ {cached_count} ጥያቄ(ዎች) በ0 ሰከንድ ተሞሉ!")
         return True
 
-    delay = 0.25 if len(keys) > 1 else 0.65
+    delay = 0.15 if len(keys) > 1 else 0.45
     temp = 0.2 if retry_mode else 0.1
 
     if len(need_ai) >= 2:
@@ -984,14 +1061,11 @@ def answer_mc_questions_fast(g_sess, keys, key_state, mc_items, post_data, cours
 
             prompt = (
                 f"You are a 100%-accurate Digital Literacy, Computer Science, and Python tutor. "
-                f"Carefully analyze EVERY question below and choose the exact correct option(s). "
-                f"NEVER pick any option marked as PREVIOUSLY TRIED AND MARKED WRONG. "
-                f"Reply ONLY with a valid JSON object mapping each question key (\"Q1\", \"Q2\", ...) "
-                f"to the 1-based option number (or list of numbers for multi-select). "
-                f"Example: {{\"Q1\": 2, \"Q2\": [1, 3]}}\n\n" + "\n\n".join(blocks)
+                f"Choose the exact correct option(s). NEVER pick any option marked WRONG. "
+                f"Reply ONLY with a JSON object like {{\"Q1\": 2, \"Q2\": [1, 3]}}.\n\n" + "\n\n".join(blocks)
             )
             log(f"⚡ [{course_label}] {len(batch)} ጥያቄዎችን በአንድ ጊዜ እየመለሰ ነው...")
-            ans = ask_gemini(g_sess, keys, key_state, prompt, temperature=temp, prefer_strong=retry_mode)
+            ans = ask_gemini(g_sess, keys, key_state, prompt, temperature=temp)
             if not ans:
                 state["running"] = False
                 return False
@@ -1030,13 +1104,13 @@ def answer_mc_questions_fast(g_sess, keys, key_state, mc_items, post_data, cours
             hint_parts.append(f"PREVIOUSLY TRIED AND MARKED WRONG (DO NOT PICK): {'; '.join(mem['wrong'])}")
         hint_line = ("\n" + "\n".join(hint_parts)) if hint_parts else ""
         prompt = (
-            f"You are a 100%-accurate Digital Literacy and IT tutor. "
+            f"You are an expert Digital Literacy and IT tutor. "
             f"Pick the exact correct option number{'(s) separated by commas' if item['is_multi'] else ''}. "
             f"NEVER pick any option listed as WRONG.{hint_line}\n"
             f"Reply ONLY with the number(s).\n\nQuestion:\n{item['qtext']}\n\nOptions:\n" + "\n".join(item["opts"])
         )
         log(f"🤖 [{course_label}] ጥያቄ: {item['qtext'][:42]}...")
-        ans = ask_gemini(g_sess, keys, key_state, prompt, temperature=temp, prefer_strong=retry_mode)
+        ans = ask_gemini(g_sess, keys, key_state, prompt, temperature=temp)
         if not ans:
             state["running"] = False
             return False
@@ -1061,7 +1135,7 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, quiz_memor
     passed, grade_info, pct = get_quiz_grade_status(qr.text)
 
     if grade_info == "no_attempts_left":
-        log(f"🚫 [{course_label}] '{title}' ተጨማሪ ሙከራ አልቋል (max attempts reached)!")
+        log(f"🚫 [{course_label}] '{title}' ተጨማሪ ሙከራ አልቋል!")
         return True, pct or 0.0, []
     if pct is not None and pct >= 99.5:
         log(f"✅ [{course_label}] 100% አልፏል: {title}")
@@ -1098,10 +1172,10 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, quiz_memor
             ar = s.post(urljoin(ar.url, pform["action"]), data=pdata, timeout=25, verify=False)
 
     if not ar or ("attempt.php" not in ar.url and "summary.php" not in ar.url):
-        log(f"⚠️ [{course_label}] Quiz መጀመር አልተቻለም ({title}) — URL: {ar.url if ar else 'None'}")
+        log(f"⚠️ [{course_label}] Quiz መጀመር አልተቻለም ({title})")
         return False, pct or 0.0, []
 
-    delay = 0.25 if len(keys) > 1 else 0.65
+    delay = 0.15 if len(keys) > 1 else 0.45
     page_guard = 0
     while state["running"] and ar and "attempt.php" in ar.url and page_guard < 100:
         page_guard += 1
@@ -1157,7 +1231,7 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, quiz_memor
                     opts_str = "\n".join([f"{i+1}. {o.get_text(strip=True)}" for i, o in enumerate(opts)])
                     prompt = f"Match the correct option number. Reply ONLY with the number.\nContext: {qtext}\nItem: {row_txt}\nOptions:\n{opts_str}"
                     log(f"🤖 [{course_label}] Matching ጥያቄ እየተመለሰ ነው...")
-                    ans = ask_gemini(g_sess, keys, key_state, prompt, prefer_strong=force_retry)
+                    ans = ask_gemini(g_sess, keys, key_state, prompt)
                     if not ans:
                         state["running"] = False
                         return False, 0.0, []
@@ -1174,7 +1248,7 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, quiz_memor
                     continue
                 prompt = f"Give a concise, exact correct answer to this question:\n{qtext}"
                 log(f"🤖 [{course_label}] የጽሁፍ ጥያቄ እየተመለሰ ነው...")
-                ans = ask_gemini(g_sess, keys, key_state, prompt, prefer_strong=force_retry)
+                ans = ask_gemini(g_sess, keys, key_state, prompt)
                 if not ans:
                     state["running"] = False
                     return False, 0.0, []
@@ -1358,7 +1432,7 @@ def process_single_course(s, g_sess, username, course_url, course_num, total_cou
                 if not state["running"]:
                     return
                 complete_book_or_page(s, item[0])
-            with ThreadPoolExecutor(max_workers=8) as ex:
+            with ThreadPoolExecutor(max_workers=12) as ex:
                 list(ex.map(_read_one, reading_batch))
             for u, _t in reading_batch:
                 visited_urls.add(u)
@@ -1481,12 +1555,12 @@ def run_worker(username, password, manual_courses, keys):
     state["current_user"] = username
     set_step("Login እየተደረገ ነው...")
     login_url = "https://digitalamhara.et/dl/login/index.php"
-    key_state = {"idx": 0, "model_idx": 0}
+    key_state = {"idx": 0}
 
     threading.Thread(target=keep_alive_loop, daemon=True).start()
 
     try:
-        s = make_session(pool_size=14, verify=False)
+        s = make_session(pool_size=16, verify=False)
         g_sess = make_session(pool_size=6, verify=True)
 
         log(f"🔑 [{username}] Login እየተደረገ ነው...")
@@ -1615,7 +1689,7 @@ def start():
             cert_files.clear()
             state["logs"] = [f"🆕 አዲስ ሰው ተቀይሯል ({email})፤ ቦቱ ተጀምሯል..."]
         else:
-            state["logs"] = [f"🚀 [{email}] ቦቱ ተጀምሯል (ያለፉትን ቁልፎች ከፍቶ ሰርተፍኬት ያወጣል)..."]
+            state["logs"] = [f"🚀 [{email}] ቦቱ ተጀምሯል (በፈጣን ሞዴል ያለፉትን ቁልፎች ይከፍታል)..."]
 
     save_state_disk()
     threading.Thread(target=run_worker, args=(email, password, d.get("courses", ""), keys), daemon=True).start()
