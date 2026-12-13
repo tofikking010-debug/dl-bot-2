@@ -106,7 +106,7 @@ HTML = """
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Digital Amhara Bot Pro (3 ኮርስ + 3 PDF)</title>
+<title>Digital Amhara Bot Pro v2 (3 ኮርስ + 3 PDF)</title>
 <style>
   * { box-sizing: border-box; }
   body { font-family: system-ui, -apple-system, sans-serif; background: #f4f6f9; margin: 0; padding: 12px; color: #222; }
@@ -140,7 +140,7 @@ HTML = """
 </head>
 <body>
 <div class="card">
-  <h2>🤖 Digital Amhara Bot Pro (3 ኮርስ + 3 PDF)</h2>
+  <h2>🤖 Digital Amhara Bot Pro v2 (3 ኮርስ + 3 PDF)</h2>
   <div id="run-badge">⚪ ዝግጁ ነው (Browser ብትዘጋም ስራው አይቆምም!)</div>
   <button class="btn-test" onclick="testConn()">🔍 ግንኙነት ፈትሽ (Test Connection)</button>
 
@@ -357,7 +357,13 @@ def names_match(quiz_title, prereq_name):
     nums_b = re.findall(r"\d+", b)
     if nums_a and nums_b and nums_a != nums_b:
         return False
-    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.80
+    if difflib.SequenceMatcher(None, a, b).ratio() >= 0.78:
+        return True
+    toks_a = set(re.findall(r"[a-z0-9]+", (quiz_title or "").lower())) - {"quiz", "the", "and", "of"}
+    toks_b = set(re.findall(r"[a-z0-9]+", (prereq_name or "").lower())) - {"quiz", "the", "and", "of"}
+    if toks_a and toks_b and (toks_a.issubset(toks_b) or toks_b.issubset(toks_a)):
+        return True
+    return False
 
 def is_cert_url(url):
     u = (url or "").lower()
@@ -372,7 +378,7 @@ def is_cert_url(url):
 def is_cert_activity(act, href, title, section_title=""):
     if is_cert_url(href):
         return True
-    cls = " ".join(act.get("class") or []).lower()
+    cls = " ".join(act.get("class") or []).lower() if act else ""
     if any(k in cls for k in ["modtype_customcert", "modtype_certificate", "modtype_simplecertificate", "modtype_coursecertificate"]):
         return True
     if "/mod/" in (href or "") and "/mod/quiz/" not in (href or ""):
@@ -445,19 +451,23 @@ def build_safe_form_data(form, include_submit=True):
             submit_added = True
     return data
 
-def ask_gemini(g_sess, keys, key_state, prompt, temperature=0.1):
-    models = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+def ask_gemini(g_sess, keys, key_state, prompt, temperature=0.1, prefer_strong=False):
+    models = (
+        ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+        if prefer_strong
+        else ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.1-flash-lite"]
+    )
     total_keys = len(keys)
     for _ in range(total_keys):
         idx = key_state["idx"] % total_keys
         api_key = keys[idx]
         if total_keys > 1:
             key_state["idx"] = (idx + 1) % total_keys
-        for _attempt in range(3):
+        m_offset = 0
+        for _attempt in range(4):
             if not state["running"]:
                 return None
-            model_idx = key_state.get("model_idx", 0) % len(models)
-            model_name = models[model_idx]
+            model_name = models[(key_state.get("model_idx", 0) + m_offset) % len(models)]
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
             try:
                 r = g_sess.post(url, json={
@@ -465,7 +475,8 @@ def ask_gemini(g_sess, keys, key_state, prompt, temperature=0.1):
                     "generationConfig": {"temperature": temperature}
                 }, timeout=25)
                 if r.status_code == 404:
-                    key_state["model_idx"] = (model_idx + 1) % len(models)
+                    m_offset += 1
+                    key_state["model_idx"] = (key_state.get("model_idx", 0) + 1) % len(models)
                     continue
                 if r.status_code == 429:
                     if total_keys > 1:
@@ -545,36 +556,49 @@ def find_user_courses(s, manual_courses, sesskey=""):
     found.sort(key=_cid_num)
     return found
 
-def fetch_course_grades_map(s, course_url):
-    grades = {}
+def fetch_course_grades_info(s, course_url):
+    """ከGrades ሰንጠረዥ ሁሉንም Quiz ሊንኮች፣ ስማቸውን እና የአሁን መቶኛ ውጤታቸውን ያወጣል።"""
+    grades_map = {}
+    grade_quizzes = []
     m = re.search(r"id=(\d+)", course_url)
     if not m:
-        return grades
+        return grades_map, grade_quizzes
     cid = m.group(1)
     try:
         r = s.get(f"https://digitalamhara.et/dl/grade/report/user/index.php?id={cid}", timeout=20, verify=False)
         soup = BeautifulSoup(r.text, "html.parser")
-        for tr in soup.select("table.user-grade tr"):
-            link = tr.select_one("a[href*='/mod/quiz/']")
+        seen = set()
+        for tr in soup.select("table.user-grade tr, table tr"):
+            link = tr.select_one("a[href*='/mod/quiz/view.php']")
             if not link:
                 continue
             href = urljoin(r.url, link["href"]).split("#")[0]
+            title = clean_link_title(link)[:65]
+            pct = None
+
             pct_cell = tr.select_one("td.column-percentage")
             if pct_cell:
                 pm = re.search(r"(\d+(?:\.\d+)?)\s*%", pct_cell.get_text(" ", strip=True))
                 if pm:
-                    grades[href] = float(pm.group(1))
-                    continue
-            g_cell = tr.select_one("td.column-grade")
-            r_cell = tr.select_one("td.column-range")
-            if g_cell and r_cell:
-                gm = re.search(r"(\d+(?:\.\d+)?)", g_cell.get_text(" ", strip=True))
-                rm = re.findall(r"(\d+(?:\.\d+)?)", r_cell.get_text(" ", strip=True))
-                if gm and rm and float(rm[-1]) > 0:
-                    grades[href] = (float(gm.group(1)) / float(rm[-1])) * 100.0
+                    pct = float(pm.group(1))
+
+            if pct is None:
+                g_cell = tr.select_one("td.column-grade")
+                r_cell = tr.select_one("td.column-range")
+                if g_cell and r_cell:
+                    gm = re.search(r"(\d+(?:\.\d+)?)", g_cell.get_text(" ", strip=True))
+                    rm = re.findall(r"(\d+(?:\.\d+)?)", r_cell.get_text(" ", strip=True))
+                    if gm and rm and float(rm[-1]) > 0:
+                        pct = (float(gm.group(1)) / float(rm[-1])) * 100.0
+
+            if pct is not None:
+                grades_map[href] = pct
+            if href not in seen:
+                seen.add(href)
+                grade_quizzes.append((href, title, pct))
     except Exception:
         pass
-    return grades
+    return grades_map, grade_quizzes
 
 def try_manual_mark_done(s, act, sesskey):
     btn = act.select_one("button[data-action='toggle-manual-completion']")
@@ -723,6 +747,8 @@ def check_my_certificates_page(s, username):
         pass
 
 def is_activity_done(act):
+    if not act:
+        return False
     comp = act.select_one(".activity-information, .completion-info, .automatic-completion-conditions, [data-region='completion-info']")
     if comp:
         ct = comp.get_text(" ", strip=True)
@@ -733,6 +759,34 @@ def is_activity_done(act):
     if act.select_one("[data-toggletype='manual:undo']"):
         return True
     return False
+
+def extract_locked_prereqs(soup):
+    prereqs = []
+    for box in soup.select(".availabilityinfo, .isrestricted"):
+        strongs = box.find_all(["strong", "b"])
+        if strongs:
+            for st_el in strongs:
+                st = st_el.get_text(" ", strip=True)
+                if st and len(st) > 3 and not re.match(r"^(?:not available|restricted)", st, re.I):
+                    prereqs.append(st)
+            continue
+
+        items = box.find_all("li") or [box]
+        for it in items:
+            txt = it.get_text(" ", strip=True)
+            for m in re.finditer(r"(?:score in|activity|complete)\s+([A-Za-z0-9][^.,;\n]+)", txt, re.I):
+                name = re.sub(r"\s*(?:show more|is marked complete).*$", "", m.group(1), flags=re.I).strip()
+                if name and len(name) > 3:
+                    prereqs.append(name)
+
+    unique = []
+    seen_n = set()
+    for p in prereqs:
+        pn = norm_name(p)
+        if pn and pn not in seen_n:
+            seen_n.add(pn)
+            unique.append(p)
+    return unique
 
 def get_quiz_grade_status(html_text):
     soup = BeautifulSoup(html_text, "html.parser")
@@ -846,6 +900,8 @@ def learn_from_quiz_view(s, view_html, base_url, quiz_memory):
     if not review_links:
         return
     last_rev = urljoin(base_url, review_links[-1]["href"])
+    if "showall=" not in last_rev:
+        last_rev += ("&showall=1" if "?" in last_rev else "?showall=1")
     try:
         rr = s.get(last_rev, timeout=20, verify=False)
         learn_from_review_html(rr.text, quiz_memory)
@@ -906,7 +962,7 @@ def answer_mc_questions_fast(g_sess, keys, key_state, mc_items, post_data, cours
         return True
 
     delay = 0.25 if len(keys) > 1 else 0.65
-    temp = 0.25 if retry_mode else 0.1
+    temp = 0.2 if retry_mode else 0.1
 
     if len(need_ai) >= 2:
         all_ok = True
@@ -935,7 +991,7 @@ def answer_mc_questions_fast(g_sess, keys, key_state, mc_items, post_data, cours
                 f"Example: {{\"Q1\": 2, \"Q2\": [1, 3]}}\n\n" + "\n\n".join(blocks)
             )
             log(f"⚡ [{course_label}] {len(batch)} ጥያቄዎችን በአንድ ጊዜ እየመለሰ ነው...")
-            ans = ask_gemini(g_sess, keys, key_state, prompt, temperature=temp)
+            ans = ask_gemini(g_sess, keys, key_state, prompt, temperature=temp, prefer_strong=retry_mode)
             if not ans:
                 state["running"] = False
                 return False
@@ -980,7 +1036,7 @@ def answer_mc_questions_fast(g_sess, keys, key_state, mc_items, post_data, cours
             f"Reply ONLY with the number(s).\n\nQuestion:\n{item['qtext']}\n\nOptions:\n" + "\n".join(item["opts"])
         )
         log(f"🤖 [{course_label}] ጥያቄ: {item['qtext'][:42]}...")
-        ans = ask_gemini(g_sess, keys, key_state, prompt, temperature=temp)
+        ans = ask_gemini(g_sess, keys, key_state, prompt, temperature=temp, prefer_strong=retry_mode)
         if not ans:
             state["running"] = False
             return False
@@ -995,31 +1051,41 @@ def answer_mc_questions_fast(g_sess, keys, key_state, mc_items, post_data, cours
 
 def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, quiz_memory, force_retry=False):
     qr = s.get(href, timeout=25, verify=False)
+    qsoup = BeautifulSoup(qr.text, "html.parser")
+
+    if "not available unless" in qr.text.lower() or "sorry, this activity is currently hidden" in qr.text.lower():
+        new_pr = extract_locked_prereqs(qsoup)
+        log(f"🔒 [{course_label}] '{title}' ራሱ ተቆልፏል! ቅድመ-ሁኔታ: {', '.join(new_pr) if new_pr else 'ያልታወቀ'}")
+        return False, None, new_pr
+
     passed, grade_info, pct = get_quiz_grade_status(qr.text)
 
     if grade_info == "no_attempts_left":
-        log(f"ℹ️ [{course_label}] ተጨማሪ ሙከራ የለውም: {title}")
-        return True, 100.0
+        log(f"🚫 [{course_label}] '{title}' ተጨማሪ ሙከራ አልቋል (max attempts reached)!")
+        return True, pct or 0.0, []
     if pct is not None and pct >= 99.5:
         log(f"✅ [{course_label}] 100% አልፏል: {title}")
-        return True, pct
+        return True, pct, []
     if passed is True and not force_retry:
         log(f"✅ [{course_label}] ቀድሞ ታልፏል ({grade_info}): {title}")
-        return True, pct or 85.0
+        return True, pct or 85.0, []
 
     learn_from_quiz_view(s, qr.text, qr.url, quiz_memory)
 
-    qsoup = BeautifulSoup(qr.text, "html.parser")
     ar = None
-
     cont = qsoup.find("a", href=re.compile(r"attempt\.php"))
     if cont:
         ar = s.get(urljoin(qr.url, cont["href"]), timeout=25, verify=False)
     else:
         form = qsoup.find("form", action=re.compile(r"startattempt\.php"))
         if not form:
-            log(f"ℹ️ [{course_label}] መጀመሪያ ቁልፍ የለውም: {title}")
-            return True, pct or 0.0
+            info_txt = ""
+            for box in qsoup.select(".quizinfo, .alert, .availabilityinfo"):
+                t = box.get_text(" ", strip=True)
+                if t:
+                    info_txt += t[:120] + " | "
+            log(f"ℹ️ [{course_label}] '{title}' መጀመሪያ ቁልፍ አልተገኘም ({info_txt or 'closed/restricted'})")
+            return True, pct or 0.0, extract_locked_prereqs(qsoup)
         fdata = build_safe_form_data(form, include_submit=True)
         ar = s.post(urljoin(qr.url, form["action"]), data=fdata, timeout=25, verify=False)
 
@@ -1033,7 +1099,7 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, quiz_memor
 
     if not ar or ("attempt.php" not in ar.url and "summary.php" not in ar.url):
         log(f"⚠️ [{course_label}] Quiz መጀመር አልተቻለም ({title}) — URL: {ar.url if ar else 'None'}")
-        return False, pct or 0.0
+        return False, pct or 0.0, []
 
     delay = 0.25 if len(keys) > 1 else 0.65
     page_guard = 0
@@ -1062,7 +1128,7 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, quiz_memor
         mc_items = []
         for q in asoup.select(".que"):
             if not state["running"]:
-                return False, 0.0
+                return False, 0.0, []
             qtext_el = q.select_one(".qtext")
             if not qtext_el:
                 continue
@@ -1091,10 +1157,10 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, quiz_memor
                     opts_str = "\n".join([f"{i+1}. {o.get_text(strip=True)}" for i, o in enumerate(opts)])
                     prompt = f"Match the correct option number. Reply ONLY with the number.\nContext: {qtext}\nItem: {row_txt}\nOptions:\n{opts_str}"
                     log(f"🤖 [{course_label}] Matching ጥያቄ እየተመለሰ ነው...")
-                    ans = ask_gemini(g_sess, keys, key_state, prompt)
+                    ans = ask_gemini(g_sess, keys, key_state, prompt, prefer_strong=force_retry)
                     if not ans:
                         state["running"] = False
-                        return False, 0.0
+                        return False, 0.0, []
                     m = re.search(r"\d+", ans)
                     pick = int(m.group()) - 1 if m else 0
                     if 0 <= pick < len(opts):
@@ -1108,10 +1174,10 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, quiz_memor
                     continue
                 prompt = f"Give a concise, exact correct answer to this question:\n{qtext}"
                 log(f"🤖 [{course_label}] የጽሁፍ ጥያቄ እየተመለሰ ነው...")
-                ans = ask_gemini(g_sess, keys, key_state, prompt)
+                ans = ask_gemini(g_sess, keys, key_state, prompt, prefer_strong=force_retry)
                 if not ans:
                     state["running"] = False
-                    return False, 0.0
+                    return False, 0.0, []
                 post_data[ti["name"]] = ans.strip()[:300]
                 time.sleep(delay)
 
@@ -1120,7 +1186,7 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, quiz_memor
                 g_sess, keys, key_state, mc_items, post_data, course_label, quiz_memory, retry_mode=force_retry
             )
             if not ok_mc:
-                return False, 0.0
+                return False, 0.0, []
 
         post_data["next"] = next_val
         ar = s.post(urljoin(ar.url, aform["action"]), data=post_data, timeout=25, verify=False)
@@ -1141,102 +1207,141 @@ def solve_quiz(s, g_sess, href, title, course_label, keys, key_state, quiz_memor
     passed_after, info_after, pct_after = get_quiz_grade_status(check_r.text)
     if passed_after is False:
         log(f"⚠️ [{course_label}] '{title}' ውጤት ({info_after}) ገና አልሞላም፤ ከReview ተምሮ ዳግም ይሞከራል...")
-        return False, pct_after or 0.0
+        return False, pct_after or 0.0, []
     log(f"✅ [{course_label}] '{title}' ተጠናቋል ({info_after})!")
-    return True, pct_after if pct_after is not None else 85.0
-
-def extract_locked_prereqs(soup):
-    prereqs = []
-    for box in soup.select(".availabilityinfo, .isrestricted"):
-        for strong in box.find_all(["strong", "b"]):
-            st = strong.get_text(" ", strip=True)
-            if st and len(st) > 3 and not re.match(r"^not available", st, re.I):
-                prereqs.append(st)
-        txt = box.get_text(" ", strip=True)
-        for m in re.finditer(r"(?:score in|activity|complete)\s+([A-Za-z0-9][^.,;\n]+)", txt, re.I):
-            name = re.sub(r"\s*show more.*$", "", m.group(1), flags=re.I).strip()
-            if name and len(name) > 3:
-                prereqs.append(name)
-    unique = []
-    seen_n = set()
-    for p in prereqs:
-        pn = norm_name(p)
-        if pn and pn not in seen_n:
-            seen_n.add(pn)
-            unique.append(p)
-    return unique
+    return True, (pct_after if pct_after is not None else 85.0), []
 
 def get_section_title(act):
+    if not act:
+        return ""
     sec = act.find_parent(["li", "div"], class_=re.compile(r"section"))
     if not sec:
         return ""
     h = sec.select_one("h2, h3, .sectionname")
     return h.get_text(" ", strip=True) if h else ""
 
+def collect_course_pages(s, course_url):
+    r = s.get(course_url, timeout=25, verify=False)
+    soup = BeautifulSoup(r.text, "html.parser")
+    sesskey = extract_sesskey(r.text)
+    soups = [soup]
+
+    m = re.search(r"id=(\d+)", course_url)
+    cid = m.group(1) if m else ""
+    if cid:
+        sec_urls = []
+        seen = {course_url.split("#")[0]}
+        for a in soup.find_all("a", href=True):
+            href = urljoin(course_url, a["href"]).split("#")[0]
+            if re.search(rf"/course/view\.php\?id={cid}&section=\d+", href) or re.search(r"/course/section\.php\?id=\d+", href):
+                if href not in seen:
+                    seen.add(href)
+                    sec_urls.append(href)
+        if sec_urls and len(soup.select("a[href*='/mod/quiz/view.php']")) < 3:
+            def _fetch_sec(u):
+                try:
+                    sr = s.get(u, timeout=20, verify=False)
+                    return BeautifulSoup(sr.text, "html.parser")
+                except Exception:
+                    return None
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                for ss in ex.map(_fetch_sec, sec_urls[:20]):
+                    if ss:
+                        soups.append(ss)
+    return soups, sesskey
+
 def process_single_course(s, g_sess, username, course_url, course_num, total_courses, keys, key_state):
     course_label = f"Course {course_num}"
     log(f"📘 [{username}] ኮርስ {course_num}/{total_courses} እየተከፈተ ነው...")
     set_step(f"ኮርስ {course_num}/{total_courses}")
 
-    grades_map = fetch_course_grades_map(s, course_url)
+    grades_map, grade_quizzes = fetch_course_grades_info(s, course_url)
 
     passed_quizzes = set()
     quiz_tries = {}
     quiz_memories = {}
     visited_urls = set()
+    extra_locked_prereqs = []
     c_title_set = False
     cert_downloaded = False
 
     for _round in range(200):
         if not state["running"]:
             break
-        r = s.get(course_url, timeout=25, verify=False)
-        sesskey = extract_sesskey(r.text)
-        soup = BeautifulSoup(r.text, "html.parser")
+        soups, sesskey = collect_course_pages(s, course_url)
+        main_soup = soups[0]
+
         if not c_title_set:
-            h1 = soup.find("h1")
+            h1 = main_soup.find("h1")
             if h1 and h1.get_text(strip=True):
                 course_label = h1.get_text(" ", strip=True)[:34]
             c_title_set = True
             set_step(f"{course_num}/{total_courses}: {course_label}")
 
-        locked_prereqs = extract_locked_prereqs(soup)
+        locked_prereqs = []
+        seen_lp = set()
+        for sp in soups:
+            for lp in extract_locked_prereqs(sp):
+                ln = norm_name(lp)
+                if ln and ln not in seen_lp:
+                    seen_lp.add(ln)
+                    locked_prereqs.append(lp)
+        for lp in extra_locked_prereqs:
+            ln = norm_name(lp)
+            if ln and ln not in seen_lp:
+                seen_lp.add(ln)
+                locked_prereqs.append(lp)
 
-        activities = soup.select("li.activity, .activity-item")
         reading_batch = []
         feedback_batch = []
-        unlocked_quizzes = []
+        quiz_dict = {}
         cert_urls = []
         did_something = False
 
-        for act in activities:
-            if not state["running"]:
-                break
-            if try_manual_mark_done(s, act, sesskey):
-                did_something = True
+        for sp in soups:
+            for act in sp.select("li.activity, .activity-item"):
+                if not state["running"]:
+                    break
+                if try_manual_mark_done(s, act, sesskey):
+                    did_something = True
 
-            link = act.select_one("a.aalink, .activityname a, .activityinstance a")
-            if not link or not link.get("href"):
-                continue
-            href = urljoin(course_url, link["href"]).split("#")[0]
-            title = clean_link_title(link)[:60]
-            sec_title = get_section_title(act)
+                link = act.select_one("a.aalink, .activityname a, .activityinstance a, a[href*='/mod/']")
+                if not link or not link.get("href"):
+                    continue
+                href = urljoin(course_url, link["href"]).split("#")[0]
+                title = clean_link_title(link)[:65]
+                sec_title = get_section_title(act)
 
-            if is_cert_activity(act, href, title, sec_title):
-                if href not in cert_urls:
+                if is_cert_activity(act, href, title, sec_title):
+                    if href not in cert_urls:
+                        cert_urls.append(href)
+                    continue
+
+                if "/mod/quiz/view.php" in href:
+                    if href not in quiz_dict:
+                        quiz_dict[href] = (title, act)
+                    continue
+
+                if "/mod/feedback/" in href and href not in visited_urls and not is_activity_done(act):
+                    feedback_batch.append((href, title))
+                    continue
+
+                if "/mod/" in href and href not in visited_urls and not is_activity_done(act):
+                    reading_batch.append((href, title))
+
+            for a in sp.find_all("a", href=True):
+                href = urljoin(course_url, a["href"]).split("#")[0]
+                title = clean_link_title(a)[:65]
+                if "/mod/quiz/view.php" in href and href not in quiz_dict:
+                    quiz_dict[href] = (title, None)
+                elif is_cert_url(href) and href not in cert_urls:
                     cert_urls.append(href)
-                continue
 
-            if "/mod/quiz/view.php" in href:
-                unlocked_quizzes.append((href, title, act))
-                continue
+        for g_href, g_title, _g_pct in grade_quizzes:
+            if g_href not in quiz_dict:
+                quiz_dict[g_href] = (g_title, None)
 
-            if "/mod/feedback/" in href and href not in visited_urls and not is_activity_done(act):
-                feedback_batch.append((href, title))
-                continue
-
-            if href not in visited_urls and not is_activity_done(act):
-                reading_batch.append((href, title))
+        unlocked_quizzes = [(h, t, a) for h, (t, a) in quiz_dict.items()]
 
         if cert_urls and not cert_downloaded and state["running"]:
             for c_idx_u, cu in enumerate(cert_urls):
@@ -1291,7 +1396,7 @@ def process_single_course(s, g_sess, username, course_url, course_num, total_cou
             if not is_blocking and prev_pct is not None and prev_pct >= 85.0:
                 passed_quizzes.add(q_href)
                 continue
-            if not is_blocking and is_activity_done(q_act):
+            if not is_blocking and q_act is not None and is_activity_done(q_act):
                 passed_quizzes.add(q_href)
                 continue
 
@@ -1307,12 +1412,20 @@ def process_single_course(s, g_sess, username, course_url, course_num, total_cou
             log(f"📝 [{course_label}] {tag}Quiz (ሙከራ {tries+1}/{max_tries}): {q_title}")
             set_step(f"{course_label} • {q_title[:24]}")
 
-            ok, new_pct = solve_quiz(
+            ok, new_pct, discovered_prereqs = solve_quiz(
                 s, g_sess, q_href, q_title, course_label, keys, key_state, q_mem,
                 force_retry=(tries > 0 or is_blocking)
             )
             if new_pct is not None:
                 grades_map[q_href] = max(grades_map.get(q_href, 0.0), new_pct)
+
+            if discovered_prereqs:
+                for dp in discovered_prereqs:
+                    if dp not in extra_locked_prereqs:
+                        extra_locked_prereqs.append(dp)
+                did_something = True
+                quiz_done_this_round = True
+                break
 
             if ok and not is_blocking:
                 passed_quizzes.add(q_href)
@@ -1339,17 +1452,21 @@ def process_single_course(s, g_sess, username, course_url, course_num, total_cou
             break
 
     if state["running"] and not cert_downloaded:
-        r = s.get(course_url, timeout=25, verify=False)
-        soup = BeautifulSoup(r.text, "html.parser")
+        soups, _ = collect_course_pages(s, course_url)
         final_certs = []
-        for act in soup.select("li.activity, .activity-item"):
-            link = act.select_one("a.aalink, .activityname a, .activityinstance a")
-            if not link or not link.get("href"):
-                continue
-            href = urljoin(course_url, link["href"]).split("#")[0]
-            title = clean_link_title(link)
-            if is_cert_activity(act, href, title, get_section_title(act)):
-                if href not in final_certs:
+        for sp in soups:
+            for act in sp.select("li.activity, .activity-item"):
+                link = act.select_one("a.aalink, .activityname a, .activityinstance a, a[href*='/mod/']")
+                if not link or not link.get("href"):
+                    continue
+                href = urljoin(course_url, link["href"]).split("#")[0]
+                title = clean_link_title(link)
+                if is_cert_activity(act, href, title, get_section_title(act)):
+                    if href not in final_certs:
+                        final_certs.append(href)
+            for a in sp.find_all("a", href=True):
+                href = urljoin(course_url, a["href"]).split("#")[0]
+                if is_cert_url(href) and href not in final_certs:
                     final_certs.append(href)
         for c_idx_u, cu in enumerate(final_certs):
             lbl = course_label if c_idx_u == 0 else f"{course_label}_{c_idx_u+1}"
