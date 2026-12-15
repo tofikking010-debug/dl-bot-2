@@ -1,5 +1,6 @@
 import os
 import io
+import gc
 import re
 import time
 import uuid
@@ -24,13 +25,16 @@ STATE_FILE = "/tmp/dl_bot_state.json"
 QCACHE_FILE = "/tmp/dl_bot_qcache.json"
 os.makedirs(CERT_DIR, exist_ok=True)
 
-cert_files = {}
 state_lock = threading.Lock()
 cache_lock = threading.Lock()
 ai_lock = threading.Lock()
+inflight_lock = threading.Lock()
+
+moodle_sem = threading.Semaphore(14)
 
 global_qcache = {}
 provisional_qcache = {}
+inflight_questions = {}
 
 GROQ_MODELS = [
     "llama-3.3-70b-versatile",
@@ -44,8 +48,8 @@ OPENROUTER_MODELS = [
     "openrouter/free"
 ]
 GEMINI_MODELS = [
-    "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
     "gemini-2.0-flash",
     "gemini-3.5-flash-lite"
 ]
@@ -59,7 +63,7 @@ state = {
     "base_url": os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/"),
     "users": [],
     "certs": [],
-    "logs": ["ዝግጁ ነው። የሰዎችን Email እና Password (1 ወይም ብዙ ሰው) እና API Key አስገብተህ '▶️ ጀምር' ንካ።"]
+    "logs": ["ዝግጁ ነው። የሰዎችን Email/Password እና API Key አስገብተህ '▶️ ሁሉንም ጀምር' ንካ።"]
 }
 
 def load_qcache():
@@ -117,7 +121,7 @@ def log(msg):
         if len(state["logs"]) > 350:
             state["logs"] = state["logs"][-350:]
 
-def update_user_status(email, status=None, step=None, error=None, inc_cert=False):
+def update_user_status(email, status=None, step=None, error=None, notes=None, quizzes=None, inc_cert=False):
     with state_lock:
         for u in state["users"]:
             if u["email"] == email:
@@ -127,13 +131,32 @@ def update_user_status(email, status=None, step=None, error=None, inc_cert=False
                     u["step"] = step
                 if error is not None:
                     u["error"] = error
+                if notes is not None:
+                    u["notes"] = notes
+                if quizzes is not None:
+                    u["quizzes"] = quizzes
                 if inc_cert:
                     u["certs_count"] = sum(
                         1 for c in state["certs"] if c.get("user") == email and c.get("is_pdf")
                     )
                 break
 
-def make_session(pool_size=16, verify=False):
+def set_external_base_url(req):
+    env_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if env_url:
+        state["base_url"] = env_url
+        return
+    try:
+        host = (req.host or "").strip()
+        if host and "127.0.0.1" not in host and "localhost" not in host:
+            scheme = req.headers.get("X-Forwarded-Proto", "https")
+            if "onrender.com" in host:
+                scheme = "https"
+            state["base_url"] = f"{scheme}://{host}".rstrip("/")
+    except Exception:
+        pass
+
+def make_session(pool_size=14, verify=False):
     s = requests.Session()
     s.verify = verify
     adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
@@ -141,19 +164,20 @@ def make_session(pool_size=16, verify=False):
     s.mount("http://", adapter)
     s.headers.update({
         "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36",
+        "Accept-Encoding": "gzip, deflate",
         "Connection": "keep-alive"
     })
     return s
 
 def keep_alive_loop():
-    """Browser ብትዘጋም Render Free Tier እንዳይተኛ በየ3 ደቂቃ ራሱን ይቀሰቅሳል።"""
+    """Chrome ቢዘጋም Render Free Tier እንዳይተኛ በየ2 ደቂቃ በውጭ HTTPS ራሱን ይቀሰቅሳል።"""
     while state["running"]:
-        for _ in range(180):
+        for _ in range(120):
             if not state["running"]:
                 return
             time.sleep(1)
         base = state.get("base_url") or os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
-        if base:
+        if base and base.startswith("http"):
             try:
                 requests.get(f"{base}/ping", timeout=10, verify=False)
             except Exception:
@@ -165,7 +189,7 @@ HTML = """
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Digital Amhara Bot Ultra v5 (ብዙ ሰው በአንድ ጊዜ + ፈጣን)</title>
+<title>Digital Amhara Bot Hyper v6 (እጅግ ፈጣን + ኖት + Quiz)</title>
 <style>
   * { box-sizing: border-box; }
   body { font-family: system-ui, -apple-system, sans-serif; background: #f4f6f9; margin: 0; padding: 12px; color: #222; }
@@ -200,10 +224,11 @@ HTML = """
   .btn-reset { background: #5f6368; width: 100%; margin-top: 8px; padding: 9px; font-size: 12.5px; border: none; border-radius: 8px; color: #fff; font-weight: bold; cursor: pointer; }
   #users-box { display: none; margin-top: 12px; padding: 10px; background: #eff6ff; border: 1px solid #93c5fd; border-radius: 10px; }
   #users-box h3 { margin: 0 0 7px 0; font-size: 13.5px; color: #1e40af; }
-  .u-item { background: #fff; padding: 7px 9px; border-radius: 7px; margin-bottom: 5px; border: 1px solid #dbeafe; font-size: 12px; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
-  .u-left { word-break: break-word; }
-  .u-step { color: #555; font-size: 11px; margin-top: 2px; }
-  .u-tag { white-space: nowrap; font-weight: bold; font-size: 11.5px; padding: 3px 7px; border-radius: 99px; background: #e5e7eb; }
+  .u-item { background: #fff; padding: 8px 10px; border-radius: 7px; margin-bottom: 6px; border: 1px solid #dbeafe; font-size: 12px; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .u-left { word-break: break-word; flex: 1; }
+  .u-step { color: #1d4ed8; font-size: 11.5px; margin-top: 2px; font-weight: 500; }
+  .u-stats { color: #475569; font-size: 11px; margin-top: 2px; }
+  .u-tag { white-space: nowrap; font-weight: bold; font-size: 11.5px; padding: 3px 8px; border-radius: 99px; background: #e5e7eb; }
   .u-tag.running { background: #dcfce7; color: #166534; }
   .u-tag.done { background: #dbeafe; color: #1e40af; }
   .u-tag.error { background: #fee2e2; color: #991b1b; }
@@ -223,8 +248,8 @@ HTML = """
 </head>
 <body>
 <div class="card">
-  <h2>⚡ Digital Amhara Bot Ultra v5 (ብዙ ሰው በአንድ ጊዜ)</h2>
-  <div id="run-badge">⚪ ዝግጁ ነው (ብዙ ሰዎችን በአንድ ጊዜ ይሰራል • Browser ቢዘጋም አይቆምም!)</div>
+  <h2>🚀 Digital Amhara Bot Hyper v6 (እጅግ ፈጣን + ኖት + Quiz)</h2>
+  <div id="run-badge">⚪ ዝግጁ ነው (ኖት እና Quiz በአንድ ጊዜ ይሰራሉ • Chrome ቢዘጋም አይቆምም!)</div>
   <div class="meta-bar">
     <span>🧠 የተማሩ መልሶች: <b id="cache-cnt">0</b></span>
     <span>👥 ሰዎች: <b id="user-cnt-top">0</b></span>
@@ -240,19 +265,19 @@ HTML = """
       <button type="button" class="btn-sub btn-bulk" onclick="toggleBulk()">📋 በብዛት ለጥፍ (Bulk)</button>
     </div>
     <div id="bulk-panel">
-      <textarea id="bulk-text" rows="3" placeholder="user1@gmail.com,pass123&#10;user2@gmail.com,pass456&#10;user3@gmail.com,pass789"></textarea>
+      <textarea id="bulk-text" rows="3" placeholder="user1@gmail.com,pass123&#10;user2@gmail.com,pass456"></textarea>
       <button type="button" class="btn-sub btn-add" style="width:100%;margin-top:6px;" onclick="applyBulk()">✅ ወደ ዝርዝሩ ጨምር</button>
     </div>
   </div>
-  <div class="hint">Refresh ብታደርግ ወይም Browser ዘግተህ ብትመለስ የገቡት ሰዎችና API Keys አይጠፉም።</div>
+  <div class="hint">Chrome ዘግተህ ብትወጣም ሰርቨሩ ላይ አይቋረጥም፤ ስትመለስ ሁሉንም ሰርተፍኬቶች ዝግጁ ሆነው ታገኛቸዋለህ።</div>
 
-  <label>⚡ በአንድ ጊዜ የሚሰሩ ሰዎች (Parallel Speed):</label>
+  <label>⚡ በአንድ ጊዜ የሚሰሩ ሰዎች (2–3 በጣም ፈጣንና ሰርቨር ሳይጨናነቅ ይሰራል):</label>
   <select id="concurrency">
     <option value="1">1 ሰው በተራ</option>
-    <option value="2">2 ሰዎች በአንድ ጊዜ</option>
+    <option value="2">2 ሰዎች በአንድ ጊዜ (በጣም ፈጣን)</option>
     <option value="3" selected>3 ሰዎች በአንድ ጊዜ (ምርጥ • ፈጣን)</option>
-    <option value="4">4 ሰዎች በአንድ ጊዜ (በጣም ፈጣን)</option>
-    <option value="5">5 ሰዎች በአንድ ጊዜ (Turbo)</option>
+    <option value="4">4 ሰዎች በአንድ ጊዜ</option>
+    <option value="5">5 ሰዎች በአንድ ጊዜ</option>
   </select>
 
   <label>የኮርስ ሊንኮች (ባዶ ከተውከው 3ቱንም ኮርሶች ራሱ ያገኛል):</label>
@@ -273,7 +298,7 @@ HTML = """
   <button class="btn-reset" onclick="resetSession()">🔄 አዲስ ዙር (አካውንቶችና ሰርተፍኬቶችን አጽዳ — API Keys እና የተማሩ መልሶች ይቆያሉ)</button>
 
   <div id="users-box">
-    <h3>📊 የእያንዳንዱ ሰው ሁኔታ (Live)</h3>
+    <h3>📊 የእያንዳንዱ ሰው Live ሁኔታ</h3>
     <div id="users-list"></div>
   </div>
 
@@ -468,7 +493,7 @@ async function fetchLogs() {
       badge.className = 'active';
       const activeCnt = (data.users || []).filter(u => u.status === 'running').length;
       const doneCnt = (data.users || []).filter(u => u.status === 'done').length;
-      badge.textContent = `🟢 እየሰራ ነው (${activeCnt} በአንድ ጊዜ • ${doneCnt}/${(data.users || []).length} ተጠናቀዋል) — Browser ብትዘጋም አይቆምም!`;
+      badge.textContent = `🟢 እየሰራ ነው (${activeCnt} በአንድ ጊዜ • ${doneCnt}/${(data.users || []).length} ተጠናቀዋል) — Chrome ቢዘጋም አይቆምም!`;
       startBtn.disabled = true;
     } else if (data.aborted_reason) {
       badge.className = 'error';
@@ -476,7 +501,7 @@ async function fetchLogs() {
       startBtn.disabled = false;
     } else {
       badge.className = '';
-      badge.textContent = '⚪ ዝግጁ ነው (ብዙ ሰዎችን አስገብተህ በአንድ ጊዜ ጀምር)';
+      badge.textContent = '⚪ ዝግጁ ነው (ኖት እና Quiz በአንድ ጊዜ በፍጥነት ይሰራል)';
       startBtn.disabled = false;
     }
 
@@ -496,10 +521,12 @@ async function fetchLogs() {
           };
           const stTxt = stMap[u.status] || u.status;
           const stepTxt = u.error ? u.error : (u.step || '');
+          const stats = `📖 ኖት: ${u.notes || '0/0'} • 📝 Quiz: ${u.quizzes || 0} • 🎓 ${u.certs_count || 0}`;
           return `<div class="u-item">
             <div class="u-left">
-              <div><b>${u.email}</b> (🎓 ${u.certs_count || 0})</div>
+              <div><b>${u.email}</b></div>
               <div class="u-step">${stepTxt}</div>
+              <div class="u-stats">${stats}</div>
             </div>
             <span class="u-tag ${u.status}">${stTxt}</span>
           </div>`;
@@ -644,13 +671,9 @@ def save_pdf_cert(username, course_label, pdf_bytes):
     cid = uuid.uuid4().hex[:10]
     fname = f"{safe_filename(username.split('@')[0])}_{safe_filename(course_label)}.pdf"
     fpath = os.path.join(CERT_DIR, f"{cid}_{fname}")
-    try:
-        with open(fpath, "wb") as f:
-            f.write(pdf_bytes)
-    except Exception:
-        fpath = ""
+    with open(fpath, "wb") as f:
+        f.write(pdf_bytes)
     with state_lock:
-        cert_files[cid] = {"filename": fname, "data": pdf_bytes, "path": fpath}
         state["certs"].append({
             "id": cid,
             "user": username,
@@ -691,6 +714,16 @@ def build_safe_form_data(form, include_submit=True):
             submit_added = True
     return data
 
+def m_get(s, url, timeout=16, stream=False):
+    with moodle_sem:
+        return s.get(url, timeout=timeout, verify=False, stream=stream)
+
+def m_post(s, url, data=None, json_data=None, timeout=18):
+    with moodle_sem:
+        if json_data is not None:
+            return s.post(url, json=json_data, timeout=timeout, verify=False)
+        return s.post(url, data=data, timeout=timeout, verify=False)
+
 def detect_provider(api_key):
     if api_key.startswith("gsk_"):
         return "groq"
@@ -725,7 +758,7 @@ def build_ai_candidates(keys):
 def sleep_interruptible(seconds):
     end_t = time.time() + seconds
     while state["running"] and time.time() < end_t:
-        time.sleep(min(0.5, max(0.05, end_t - time.time())))
+        time.sleep(min(0.4, max(0.05, end_t - time.time())))
 
 def ask_ai(ai_sess, keys, key_state, prompt, temperature=0.0):
     for _round in range(12):
@@ -748,7 +781,7 @@ def ask_ai(ai_sess, keys, key_state, prompt, temperature=0.0):
                 earliest = min(pair_cooldown.get((c[2], c[3]), now) for c in cands)
 
         if not ready:
-            wait_s = max(3.0, min(20.0, earliest - now + 1.0))
+            wait_s = max(3.0, min(18.0, earliest - now + 1.0))
             log(f"⏳ የAPI ደቂቃ ገደብ ሞልቷል — {int(wait_s)} ሰከንድ ጠብቆ ራሱ ይቀጥላል...")
             sleep_interruptible(wait_s)
             continue
@@ -770,9 +803,9 @@ def ask_ai(ai_sess, keys, key_state, prompt, temperature=0.0):
                                 {"role": "user", "content": prompt}
                             ],
                             "temperature": temperature,
-                            "max_tokens": 512
+                            "max_tokens": 320
                         },
-                        timeout=15
+                        timeout=12
                     )
                 elif prov == "openrouter":
                     r = ai_sess.post(
@@ -790,9 +823,9 @@ def ask_ai(ai_sess, keys, key_state, prompt, temperature=0.0):
                                 {"role": "user", "content": prompt}
                             ],
                             "temperature": temperature,
-                            "max_tokens": 512
+                            "max_tokens": 320
                         },
-                        timeout=18
+                        timeout=15
                     )
                 else:
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
@@ -800,9 +833,9 @@ def ask_ai(ai_sess, keys, key_state, prompt, temperature=0.0):
                         url,
                         json={
                             "contents": [{"parts": [{"text": prompt}]}],
-                            "generationConfig": {"temperature": temperature, "maxOutputTokens": 512}
+                            "generationConfig": {"temperature": temperature, "maxOutputTokens": 320}
                         },
-                        timeout=15
+                        timeout=13
                     )
 
                 if r.status_code in (401, 403):
@@ -816,8 +849,8 @@ def ask_ai(ai_sess, keys, key_state, prompt, temperature=0.0):
                     continue
                 if r.status_code == 429:
                     retry_after = r.headers.get("Retry-After")
-                    cool = float(retry_after) if (retry_after and retry_after.replace(".", "", 1).isdigit()) else 25.0
-                    cool = max(10.0, min(55.0, cool))
+                    cool = float(retry_after) if (retry_after and retry_after.replace(".", "", 1).isdigit()) else 22.0
+                    cool = max(10.0, min(50.0, cool))
                     with ai_lock:
                         pair_cooldown[(api_key, model_name)] = time.time() + cool
                     continue
@@ -880,7 +913,7 @@ def find_user_courses(s, manual_courses, sesskey=""):
                 "methodname": "core_course_get_enrolled_courses_by_timeline_classification",
                 "args": {"offset": 0, "limit": 24, "classification": "all", "sort": "fullname"}
             }]
-            ar = s.post(ajax_url, json=payload, timeout=20, verify=False)
+            ar = m_post(s, ajax_url, json_data=payload, timeout=16)
             adata = ar.json()
             if isinstance(adata, list) and adata and not adata[0].get("error"):
                 for c in adata[0].get("data", {}).get("courses", []):
@@ -892,14 +925,13 @@ def find_user_courses(s, manual_courses, sesskey=""):
             pass
 
     if not found:
-        pages = [
+        for page_url in [
             "https://digitalamhara.et/dl/grade/report/overview/index.php",
             "https://digitalamhara.et/dl/my/courses.php",
             "https://digitalamhara.et/dl/my/"
-        ]
-        for page_url in pages:
+        ]:
             try:
-                r = s.get(page_url, timeout=20, verify=False)
+                r = m_get(s, page_url, timeout=16)
                 soup = BeautifulSoup(r.text, "html.parser")
                 for a in soup.find_all("a", href=True):
                     href = a["href"]
@@ -913,6 +945,7 @@ def find_user_courses(s, manual_courses, sesskey=""):
                         if cid != "1" and cid not in seen_ids:
                             seen_ids.add(cid)
                             found.append(f"https://digitalamhara.et/dl/course/view.php?id={cid}")
+                del soup
             except Exception:
                 pass
 
@@ -930,7 +963,7 @@ def fetch_course_grades_info(s, course_url):
         return grades_map, grade_quizzes
     cid = m.group(1)
     try:
-        r = s.get(f"https://digitalamhara.et/dl/grade/report/user/index.php?id={cid}", timeout=20, verify=False)
+        r = m_get(s, f"https://digitalamhara.et/dl/grade/report/user/index.php?id={cid}", timeout=16)
         soup = BeautifulSoup(r.text, "html.parser")
         seen = set()
         for tr in soup.select("table.user-grade tr, table tr"):
@@ -961,6 +994,7 @@ def fetch_course_grades_info(s, course_url):
             if href not in seen:
                 seen.add(href)
                 grade_quizzes.append((href, title, pct))
+        del soup
     except Exception:
         pass
     return grades_map, grade_quizzes
@@ -981,19 +1015,19 @@ def try_manual_mark_done(s, act, sesskey):
             "methodname": "core_completion_update_activity_completion_status_manually",
             "args": {"cmid": int(cmid), "completed": True}
         }]
-        s.post(ajax_url, json=payload, timeout=15, verify=False)
+        m_post(s, ajax_url, json_data=payload, timeout=12)
         return True
     except Exception:
         return False
 
 def complete_feedback_activity(s, url):
     try:
-        r = s.get(url, timeout=20, verify=False)
+        r = m_get(s, url, timeout=16)
         soup = BeautifulSoup(r.text, "html.parser")
         complete_link = soup.find("a", href=re.compile(r"complete\.php"))
         if not complete_link:
             return
-        fr = s.get(urljoin(r.url, complete_link["href"]), timeout=20, verify=False)
+        fr = m_get(s, urljoin(r.url, complete_link["href"]), timeout=16)
         fsoup = BeautifulSoup(fr.text, "html.parser")
         form = fsoup.find("form", action=re.compile(r"complete\.php"))
         if not form:
@@ -1016,35 +1050,45 @@ def complete_feedback_activity(s, url):
                 opts = [o.get("value") for o in sel.find_all("option") if o.get("value") and o.get("value") != "0"]
                 if opts:
                     data[sel["name"]] = opts[-1]
-        s.post(urljoin(fr.url, form.get("action") or fr.url), data=data, timeout=20, verify=False)
+        m_post(s, urljoin(fr.url, form.get("action") or fr.url), data=data, timeout=16)
     except Exception:
         pass
 
-def complete_book_or_page(s, url):
+def fast_view_note(s, url):
     try:
-        r = s.get(url, timeout=16, verify=False)
         if "/mod/book/" in url:
+            r = m_get(s, url, timeout=10)
             visited = {r.url}
-            for _ in range(25):
+            for _ in range(15):
                 if not state["running"]:
                     break
                 soup = BeautifulSoup(r.text, "html.parser")
                 nxt = soup.select_one("a.booknext, a[title*='Next']")
-                if not nxt or not nxt.get("href"):
+                href = nxt.get("href") if nxt else None
+                del soup
+                if not href:
                     break
-                next_url = urljoin(r.url, nxt["href"])
+                next_url = urljoin(r.url, href)
                 if next_url in visited:
                     break
                 visited.add(next_url)
-                r = s.get(next_url, timeout=16, verify=False)
+                r = m_get(s, next_url, timeout=10)
+            return
+
+        with moodle_sem:
+            with s.get(url, timeout=9, verify=False, stream=True) as r:
+                ct = (r.headers.get("Content-Type") or "").lower()
+                if "text/html" in ct:
+                    for _chunk in r.iter_content(chunk_size=1024):
+                        break
     except Exception:
         pass
 
 def claim_course_cert(s, username, course_label, cert_url, silent_if_locked=False):
     if not silent_if_locked:
-        log(f"🎓 [{username}] ሰርተፍኬት እየወረደ ነው ({course_label})...")
+        log(f"🎓 [{username.split('@')[0]}] ሰርተፍኬት እየወረደ ነው ({course_label})...")
     try:
-        r = s.get(cert_url, timeout=28, verify=False)
+        r = m_get(s, cert_url, timeout=25)
         if is_pdf_response(r):
             save_pdf_cert(username, course_label, r.content)
             return True
@@ -1053,7 +1097,7 @@ def claim_course_cert(s, username, course_label, cert_url, silent_if_locked=Fals
 
         if "/mod/customcert/view.php" in cert_url:
             sep = "&" if "?" in cert_url else "?"
-            pr = s.get(f"{cert_url}{sep}downloadown=1", timeout=28, verify=False)
+            pr = m_get(s, f"{cert_url}{sep}downloadown=1", timeout=25)
             if is_pdf_response(pr):
                 save_pdf_cert(username, course_label, pr.content)
                 return True
@@ -1066,7 +1110,11 @@ def claim_course_cert(s, username, course_label, cert_url, silent_if_locked=Fals
             fdata = build_safe_form_data(form, include_submit=True)
             if not fdata:
                 continue
-            pr = s.get(action, params=fdata, timeout=28, verify=False) if method == "get" else s.post(action, data=fdata, timeout=28, verify=False)
+            if method == "get":
+                with moodle_sem:
+                    pr = s.get(action, params=fdata, timeout=25, verify=False)
+            else:
+                pr = m_post(s, action, data=fdata, timeout=25)
             if is_pdf_response(pr):
                 save_pdf_cert(username, course_label, pr.content)
                 return True
@@ -1076,7 +1124,7 @@ def claim_course_cert(s, username, course_label, cert_url, silent_if_locked=Fals
             hl = h.lower()
             if any(k in hl for k in ["downloadown", "downloadissue", "action=get", "pluginfile.php", "tool/certificate/view.php", "issue", ".pdf"]):
                 full = urljoin(r.url, h)
-                pr = s.get(full, timeout=28, verify=False)
+                pr = m_get(s, full, timeout=25)
                 if is_pdf_response(pr):
                     save_pdf_cert(username, course_label, pr.content)
                     return True
@@ -1085,22 +1133,22 @@ def claim_course_cert(s, username, course_label, cert_url, silent_if_locked=Fals
             src = tag.get("src") or tag.get("data")
             if src:
                 full = urljoin(r.url, src)
-                pr = s.get(full, timeout=28, verify=False)
+                pr = m_get(s, full, timeout=25)
                 if is_pdf_response(pr):
                     save_pdf_cert(username, course_label, pr.content)
                     return True
 
         if not silent_if_locked:
-            log(f"⚠️ [{username}] [{course_label}] ሰርተፍኬቱ ገና አልተከፈተም።")
+            log(f"⚠️ [{username.split('@')[0]}] [{course_label}] ሰርተፍኬቱ ገና አልተከፈተም።")
         return False
     except Exception as e:
         if not silent_if_locked:
-            log(f"❌ [{username}] [{course_label}] ሰርተፍኬት ማውረድ ስህተት: {e}")
+            log(f"❌ [{username.split('@')[0]}] [{course_label}] ሰርተፍኬት ማውረድ ስህተት: {e}")
         return False
 
 def check_my_certificates_page(s, username):
     try:
-        r = s.get("https://digitalamhara.et/dl/admin/tool/certificate/my.php", timeout=18, verify=False)
+        r = m_get(s, "https://digitalamhara.et/dl/admin/tool/certificate/my.php", timeout=15)
         if r.status_code != 200:
             return
         soup = BeautifulSoup(r.text, "html.parser")
@@ -1108,9 +1156,10 @@ def check_my_certificates_page(s, username):
             hl = a["href"].lower()
             if "pluginfile.php" in hl or "view.php?code=" in hl or ".pdf" in hl:
                 full = urljoin(r.url, a["href"])
-                pr = s.get(full, timeout=28, verify=False)
+                pr = m_get(s, full, timeout=25)
                 if is_pdf_response(pr):
                     save_pdf_cert(username, f"Certificate_{idx}", pr.content)
+        del soup
     except Exception:
         pass
 
@@ -1154,11 +1203,14 @@ def extract_locked_prereqs(soup):
         if not avail:
             continue
         active_link = act.select_one("a.aalink[href*='/mod/'], .activityname a[href*='/mod/']")
-        if active_link and "not available unless" not in avail.get_text(" ", strip=True).lower():
-            continue
-        if active_link and "dimmed" not in " ".join(act.get("class") or []).lower():
+        act_cls = " ".join(act.get("class") or []).lower()
+        if active_link and "dimmed" not in act_cls:
             continue
         _pull_from_box(avail)
+
+    for sec_avail in soup.select(".section-availability .availabilityinfo, li.section > .content > .availabilityinfo"):
+        if "not available unless" in sec_avail.get_text(" ", strip=True).lower():
+            _pull_from_box(sec_avail)
 
     if not found_any_act:
         for box in soup.select(".availabilityinfo, .isrestricted"):
@@ -1294,19 +1346,22 @@ def learn_from_review_html(html_text, quiz_memory):
                         g_entry["wrong"].append(lbl)
                         cache_updated = True
 
+    del soup
     if cache_updated:
         save_qcache()
 
 def learn_from_quiz_view(s, view_html, base_url, quiz_memory):
     soup = BeautifulSoup(view_html, "html.parser")
     review_links = soup.find_all("a", href=re.compile(r"review\.php\?attempt="))
-    if not review_links:
+    last_href = review_links[-1]["href"] if review_links else None
+    del soup
+    if not last_href:
         return
-    last_rev = urljoin(base_url, review_links[-1]["href"])
+    last_rev = urljoin(base_url, last_href)
     if "showall=" not in last_rev:
         last_rev += ("&showall=1" if "?" in last_rev else "?showall=1")
     try:
-        rr = s.get(last_rev, timeout=18, verify=False)
+        rr = m_get(s, last_rev, timeout=16)
         learn_from_review_html(rr.text, quiz_memory)
     except Exception:
         pass
@@ -1348,7 +1403,7 @@ def get_merged_memory(q_key, quiz_memory):
             "provisional": list(prov) if prov else []
         }
 
-def extract_mc_from_soup(soup):
+def extract_mc_from_soup(soup, keep_inputs=True):
     items = []
     for q in soup.select(".que"):
         qtext_el = q.select_one(".qtext")
@@ -1361,33 +1416,103 @@ def extract_mc_from_soup(soup):
         is_multi = inputs[0].get("type") == "checkbox"
         raw_opts = [extract_option_label(inp_el) for inp_el in inputs]
         opts = [f"{idx+1}. {lbl}" for idx, lbl in enumerate(raw_opts)]
-        items.append({
+        item = {
             "q_key": norm_name(qtext)[:180],
             "qtext": qtext,
-            "inputs": inputs,
             "is_multi": is_multi,
             "raw_opts": raw_opts,
             "opts": opts
-        })
+        }
+        if keep_inputs:
+            item["inputs"] = inputs
+        items.append(item)
     return items
 
-def batch_solve_items_with_ai(ai_sess, keys, key_state, items, tag_label, retry_mode=False):
+def batch_solve_items_with_ai(ai_sess, keys, key_state, items, tag_label, quiz_memory, retry_mode=False):
     result = {}
     if not items:
         return result
 
-    temp = 0.15 if retry_mode else 0.0
-    chunk_size = 8
+    to_ask = []
+    waited_items = []
+    my_events = {}
 
-    for b_start in range(0, len(items), chunk_size):
-        if not state["running"]:
-            return None
-        batch = items[b_start:b_start + chunk_size]
+    if not retry_mode:
+        for item in items:
+            qk = item["q_key"]
+            ev_to_wait = None
+            with inflight_lock:
+                if qk in inflight_questions:
+                    ev_to_wait = inflight_questions[qk]
+                else:
+                    ev = threading.Event()
+                    inflight_questions[qk] = ev
+                    my_events[qk] = ev
+                    to_ask.append(item)
+            if ev_to_wait is not None:
+                waited_items.append((item, ev_to_wait))
+    else:
+        to_ask = list(items)
 
-        if len(batch) >= 2:
-            blocks = []
-            for idx, item in enumerate(batch, start=1):
-                mode_txt = "MULTIPLE answers (JSON array of numbers)" if item["is_multi"] else "SINGLE best answer number"
+    try:
+        temp = 0.15 if retry_mode else 0.0
+        chunk_size = 8
+
+        for b_start in range(0, len(to_ask), chunk_size):
+            if not state["running"]:
+                return None
+            batch = to_ask[b_start:b_start + chunk_size]
+
+            if len(batch) >= 2:
+                blocks = []
+                for idx, item in enumerate(batch, start=1):
+                    mode_txt = "MULTIPLE answers (JSON array of numbers)" if item["is_multi"] else "SINGLE best answer number"
+                    mem = item.get("mem") or {}
+                    hint_parts = []
+                    if mem.get("rightanswer"):
+                        hint_parts.append(f"Official answer hint: {mem['rightanswer']}")
+                    if mem.get("wrong"):
+                        hint_parts.append(f"ELIMINATED WRONG OPTIONS (NEVER PICK): {'; '.join(mem['wrong'])}")
+                    hint_line = ("\n" + "\n".join(hint_parts)) if hint_parts else ""
+                    blocks.append(f"Q{idx} [{mode_txt}]: {item['qtext']}{hint_line}\n" + "\n".join(item["opts"]))
+
+                prompt = (
+                    "Carefully analyze EVERY question below with 100% precision. "
+                    "Pay close attention to negation words like NOT, EXCEPT, LEAST, FALSE, and Python code/indexing details. "
+                    "NEVER select any eliminated wrong option. "
+                    "Output ONLY a valid JSON object mapping \"Q1\", \"Q2\", ... to the exact 1-based option number "
+                    "(or JSON array of numbers for multi-select). Example: {\"Q1\": 2, \"Q2\": [1, 3]}\n\n"
+                    + "\n\n".join(blocks)
+                )
+                log(f"⚡ {tag_label} {len(batch)} ጥያቄዎች በ1 ጥሪ እየተመለሱ ነው...")
+                ans = ask_ai(ai_sess, keys, key_state, prompt, temperature=temp)
+                if not ans:
+                    return None
+
+                parsed = None
+                try:
+                    jm = re.search(r"\{[\s\S]*\}", ans)
+                    if jm:
+                        parsed = json.loads(jm.group(0))
+                except Exception:
+                    parsed = None
+
+                if isinstance(parsed, dict) and len(parsed) >= len(batch):
+                    for idx, item in enumerate(batch, start=1):
+                        val = parsed.get(f"Q{idx}", parsed.get(str(idx), 1))
+                        nums = [int(n) - 1 for n in re.findall(r"\d+", str(val))] or [0]
+                        if not item["is_multi"]:
+                            nums = [nums[0]]
+                        valid_nums = [p for p in nums if 0 <= p < len(item["raw_opts"])] or [0]
+                        chosen_texts = [item["raw_opts"][p] for p in valid_nums]
+                        result[item["q_key"]] = {"indices": valid_nums, "texts": chosen_texts}
+                        with cache_lock:
+                            provisional_qcache[item["q_key"]] = chosen_texts
+                    continue
+
+            for item in batch:
+                if not state["running"]:
+                    return None
                 mem = item.get("mem") or {}
                 hint_parts = []
                 if mem.get("rightanswer"):
@@ -1395,68 +1520,49 @@ def batch_solve_items_with_ai(ai_sess, keys, key_state, items, tag_label, retry_
                 if mem.get("wrong"):
                     hint_parts.append(f"ELIMINATED WRONG OPTIONS (NEVER PICK): {'; '.join(mem['wrong'])}")
                 hint_line = ("\n" + "\n".join(hint_parts)) if hint_parts else ""
-                blocks.append(f"Q{idx} [{mode_txt}]: {item['qtext']}{hint_line}\n" + "\n".join(item["opts"]))
+                prompt = (
+                    f"Carefully verify the exact correct option number{'(s) separated by commas' if item['is_multi'] else ''}. "
+                    f"Pay close attention to NOT/EXCEPT/Python details. NEVER pick eliminated wrong options.{hint_line}\n"
+                    f"Reply ONLY with the number(s).\n\nQuestion:\n{item['qtext']}\n\nOptions:\n" + "\n".join(item["opts"])
+                )
+                ans = ask_ai(ai_sess, keys, key_state, prompt, temperature=temp)
+                if not ans:
+                    return None
+                nums = [int(n) - 1 for n in re.findall(r"\d+", ans)] or [0]
+                if not item["is_multi"]:
+                    nums = [nums[0]]
+                valid_nums = [p for p in nums if 0 <= p < len(item["raw_opts"])] or [0]
+                chosen_texts = [item["raw_opts"][p] for p in valid_nums]
+                result[item["q_key"]] = {"indices": valid_nums, "texts": chosen_texts}
+                with cache_lock:
+                    provisional_qcache[item["q_key"]] = chosen_texts
+    finally:
+        if my_events:
+            with inflight_lock:
+                for qk, ev in my_events.items():
+                    ev.set()
+                    if inflight_questions.get(qk) is ev:
+                        del inflight_questions[qk]
 
-            prompt = (
-                "Carefully analyze EVERY question below with 100% precision. "
-                "Pay close attention to negation words like NOT, EXCEPT, LEAST, FALSE, and Python code/indexing details. "
-                "NEVER select any eliminated wrong option. "
-                "Output ONLY a valid JSON object mapping \"Q1\", \"Q2\", ... to the exact 1-based option number "
-                "(or JSON array of numbers for multi-select). Example: {\"Q1\": 2, \"Q2\": [1, 3]}\n\n"
-                + "\n\n".join(blocks)
-            )
-            log(f"⚡ {tag_label} {len(batch)} ጥያቄዎች በ1 ጥሪ በጥራት እየተመለሱ ነው...")
-            ans = ask_ai(ai_sess, keys, key_state, prompt, temperature=temp)
-            if not ans:
-                return None
-
-            parsed = None
-            try:
-                jm = re.search(r"\{[\s\S]*\}", ans)
-                if jm:
-                    parsed = json.loads(jm.group(0))
-            except Exception:
-                parsed = None
-
-            if isinstance(parsed, dict) and len(parsed) >= len(batch):
-                for idx, item in enumerate(batch, start=1):
-                    val = parsed.get(f"Q{idx}", parsed.get(str(idx), 1))
-                    nums = [int(n) - 1 for n in re.findall(r"\d+", str(val))] or [0]
-                    if not item["is_multi"]:
-                        nums = [nums[0]]
-                    valid_nums = [p for p in nums if 0 <= p < len(item["raw_opts"])] or [0]
-                    chosen_texts = [item["raw_opts"][p] for p in valid_nums]
-                    result[item["q_key"]] = {"indices": valid_nums, "texts": chosen_texts}
-                    with cache_lock:
-                        provisional_qcache[item["q_key"]] = chosen_texts
-                continue
-
-        for item in batch:
-            if not state["running"]:
-                return None
-            mem = item.get("mem") or {}
-            hint_parts = []
-            if mem.get("rightanswer"):
-                hint_parts.append(f"Official answer hint: {mem['rightanswer']}")
-            if mem.get("wrong"):
-                hint_parts.append(f"ELIMINATED WRONG OPTIONS (NEVER PICK): {'; '.join(mem['wrong'])}")
-            hint_line = ("\n" + "\n".join(hint_parts)) if hint_parts else ""
-            prompt = (
-                f"Carefully verify the exact correct option number{'(s) separated by commas' if item['is_multi'] else ''}. "
-                f"Pay close attention to NOT/EXCEPT/Python details. NEVER pick eliminated wrong options.{hint_line}\n"
-                f"Reply ONLY with the number(s).\n\nQuestion:\n{item['qtext']}\n\nOptions:\n" + "\n".join(item["opts"])
-            )
-            ans = ask_ai(ai_sess, keys, key_state, prompt, temperature=temp)
-            if not ans:
-                return None
-            nums = [int(n) - 1 for n in re.findall(r"\d+", ans)] or [0]
+    fallback_items = []
+    for item, ev in waited_items:
+        ev.wait(timeout=18)
+        mem = get_merged_memory(item["q_key"], quiz_memory)
+        saved = mem["correct"] or ([mem["rightanswer"]] if mem["rightanswer"] else []) or mem["provisional"]
+        picks = match_saved_option_indices(item["raw_opts"], saved) if saved else []
+        if picks:
             if not item["is_multi"]:
-                nums = [nums[0]]
-            valid_nums = [p for p in nums if 0 <= p < len(item["raw_opts"])] or [0]
-            chosen_texts = [item["raw_opts"][p] for p in valid_nums]
-            result[item["q_key"]] = {"indices": valid_nums, "texts": chosen_texts}
-            with cache_lock:
-                provisional_qcache[item["q_key"]] = chosen_texts
+                picks = [picks[0]]
+            result[item["q_key"]] = {"indices": picks, "texts": [item["raw_opts"][p] for p in picks]}
+        else:
+            fallback_items.append(item)
+
+    if fallback_items and state["running"]:
+        extra = batch_solve_items_with_ai(ai_sess, keys, key_state, fallback_items, tag_label, quiz_memory, retry_mode=True)
+        if extra is None:
+            return None
+        result.update(extra)
+
     return result
 
 def prefetch_entire_quiz_answers(s, ai_sess, first_resp, first_soup, tag_label, keys, key_state, quiz_memory, retry_mode=False):
@@ -1477,52 +1583,54 @@ def prefetch_entire_quiz_answers(s, ai_sess, first_resp, first_soup, tag_label, 
     if not page_urls:
         return planned
 
-    all_soups = [first_soup]
-    def _get_page(u):
+    extracted_items = extract_mc_from_soup(first_soup, keep_inputs=False)
+
+    def _get_page_items(u):
         if not state["running"]:
-            return None
+            return []
         try:
-            pr = s.get(u, timeout=16, verify=False)
+            pr = m_get(s, u, timeout=14)
             if "attempt.php" in pr.url:
-                return BeautifulSoup(pr.text, "html.parser")
+                sp = BeautifulSoup(pr.text, "html.parser")
+                its = extract_mc_from_soup(sp, keep_inputs=False)
+                del sp
+                return its
         except Exception:
             pass
-        return None
+        return []
 
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        for sp in ex.map(_get_page, page_urls[:45]):
-            if sp is not None:
-                all_soups.append(sp)
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        for its in ex.map(_get_page_items, page_urls[:45]):
+            extracted_items.extend(its)
 
     all_need_ai = []
     seen_q = set()
     cached_hits = 0
 
-    for sp in all_soups:
-        for item in extract_mc_from_soup(sp):
-            qk = item["q_key"]
-            if not qk or qk in seen_q:
-                continue
-            seen_q.add(qk)
-            mem = get_merged_memory(qk, quiz_memory)
-            if mem["correct"] and match_saved_option_indices(item["raw_opts"], mem["correct"]):
+    for item in extracted_items:
+        qk = item["q_key"]
+        if not qk or qk in seen_q:
+            continue
+        seen_q.add(qk)
+        mem = get_merged_memory(qk, quiz_memory)
+        if mem["correct"] and match_saved_option_indices(item["raw_opts"], mem["correct"]):
+            cached_hits += 1
+            continue
+        if mem["rightanswer"] and not item["is_multi"] and match_saved_option_indices(item["raw_opts"], [mem["rightanswer"]]):
+            cached_hits += 1
+            continue
+        if not retry_mode and mem["provisional"] and not mem["wrong"]:
+            if match_saved_option_indices(item["raw_opts"], mem["provisional"]):
                 cached_hits += 1
                 continue
-            if mem["rightanswer"] and not item["is_multi"] and match_saved_option_indices(item["raw_opts"], [mem["rightanswer"]]):
-                cached_hits += 1
-                continue
-            if not retry_mode and mem["provisional"] and not mem["wrong"]:
-                if match_saved_option_indices(item["raw_opts"], mem["provisional"]):
-                    cached_hits += 1
-                    continue
-            item["mem"] = mem
-            all_need_ai.append(item)
+        item["mem"] = mem
+        all_need_ai.append(item)
 
     if cached_hits > 0:
         log(f"🧠 {tag_label} {cached_hits} ጥያቄዎች ከCache በ0 ሰከንድ ተሞሉ!")
 
     if all_need_ai and state["running"]:
-        solved = batch_solve_items_with_ai(ai_sess, keys, key_state, all_need_ai, tag_label, retry_mode=retry_mode)
+        solved = batch_solve_items_with_ai(ai_sess, keys, key_state, all_need_ai, tag_label, quiz_memory, retry_mode=retry_mode)
         if solved is None:
             return None
         planned.update(solved)
@@ -1531,21 +1639,25 @@ def prefetch_entire_quiz_answers(s, ai_sess, first_resp, first_soup, tag_label, 
 
 def solve_quiz(s, ai_sess, username, href, title, course_label, keys, key_state, quiz_memory, force_retry=False, is_blocking=False):
     tag_label = f"[{username.split('@')[0]}|{course_label[:16]}]"
-    qr = s.get(href, timeout=22, verify=False)
+    qr = m_get(s, href, timeout=18)
     qsoup = BeautifulSoup(qr.text, "html.parser")
 
     if "not available unless" in qr.text.lower() or "sorry, this activity is currently hidden" in qr.text.lower():
         new_pr = extract_locked_prereqs(qsoup)
+        del qsoup
         log(f"🔒 {tag_label} '{title}' ተቆልፏል! ቅድመ-ሁኔታ: {', '.join(new_pr) if new_pr else 'ያልታወቀ'}")
         return False, None, new_pr
 
     passed, grade_info, pct = get_quiz_grade_status(qr.text)
 
     if grade_info == "no_attempts_left":
+        del qsoup
         return True, pct or 0.0, []
     if pct is not None and pct >= 99.5:
+        del qsoup
         return True, pct, []
     if passed is True and not force_retry:
+        del qsoup
         return True, pct or 85.0, []
 
     if pct is not None:
@@ -1554,21 +1666,31 @@ def solve_quiz(s, ai_sess, username, href, title, course_label, keys, key_state,
     ar = None
     cont = qsoup.find("a", href=re.compile(r"attempt\.php"))
     if cont:
-        ar = s.get(urljoin(qr.url, cont["href"]), timeout=22, verify=False)
+        cont_href = urljoin(qr.url, cont["href"])
+        del qsoup
+        ar = m_get(s, cont_href, timeout=18)
     else:
         form = qsoup.find("form", action=re.compile(r"startattempt\.php"))
         if not form:
-            return True, pct or 0.0, extract_locked_prereqs(qsoup)
+            prs = extract_locked_prereqs(qsoup)
+            del qsoup
+            return True, pct or 0.0, prs
+        action = urljoin(qr.url, form["action"])
         fdata = build_safe_form_data(form, include_submit=True)
-        ar = s.post(urljoin(qr.url, form["action"]), data=fdata, timeout=22, verify=False)
+        del qsoup
+        ar = m_post(s, action, data=fdata, timeout=18)
 
     if ar and "startattempt.php" in ar.url:
         psoup = BeautifulSoup(ar.text, "html.parser")
         pform = psoup.find("form", action=re.compile(r"startattempt\.php"))
         if pform:
+            paction = urljoin(ar.url, pform["action"])
             pdata = build_safe_form_data(pform, include_submit=True)
             pdata["preflightcheck"] = "1"
-            ar = s.post(urljoin(ar.url, pform["action"]), data=pdata, timeout=22, verify=False)
+            del psoup
+            ar = m_post(s, paction, data=pdata, timeout=18)
+        else:
+            del psoup
 
     if not ar or ("attempt.php" not in ar.url and "summary.php" not in ar.url):
         log(f"⚠️ {tag_label} Quiz መጀመር አልተቻለም ({title})")
@@ -1580,6 +1702,7 @@ def solve_quiz(s, ai_sess, username, href, title, course_label, keys, key_state,
         planned = prefetch_entire_quiz_answers(
             s, ai_sess, ar, first_soup, tag_label, keys, key_state, quiz_memory, retry_mode=force_retry
         )
+        del first_soup
         if planned is None:
             return False, 0.0, []
         planned_answers = planned
@@ -1590,6 +1713,7 @@ def solve_quiz(s, ai_sess, username, href, title, course_label, keys, key_state,
         asoup = BeautifulSoup(ar.text, "html.parser")
         aform = asoup.find("form", id="responseform")
         if not aform:
+            del asoup
             break
 
         post_data = {}
@@ -1607,7 +1731,7 @@ def solve_quiz(s, ai_sess, username, href, title, course_label, keys, key_state,
             elif itype == "submit" and name == "next":
                 next_val = inp.get("value") or inp.get_text(strip=True) or "Next page"
 
-        page_mc = extract_mc_from_soup(asoup)
+        page_mc = extract_mc_from_soup(asoup, keep_inputs=True)
         unsolved_mc = []
         for item in page_mc:
             qk = item["q_key"]
@@ -1654,8 +1778,9 @@ def solve_quiz(s, ai_sess, username, href, title, course_label, keys, key_state,
             unsolved_mc.append(item)
 
         if unsolved_mc:
-            solved_now = batch_solve_items_with_ai(ai_sess, keys, key_state, unsolved_mc, tag_label, retry_mode=force_retry)
+            solved_now = batch_solve_items_with_ai(ai_sess, keys, key_state, unsolved_mc, tag_label, quiz_memory, retry_mode=force_retry)
             if solved_now is None:
+                del asoup
                 return False, 0.0, []
             for item in unsolved_mc:
                 pl = solved_now.get(item["q_key"], {"indices": [0]})
@@ -1665,6 +1790,7 @@ def solve_quiz(s, ai_sess, username, href, title, course_label, keys, key_state,
 
         for q in asoup.select(".que"):
             if not state["running"]:
+                del asoup
                 return False, 0.0, []
             qtext_el = q.select_one(".qtext")
             if not qtext_el:
@@ -1681,6 +1807,7 @@ def solve_quiz(s, ai_sess, username, href, title, course_label, keys, key_state,
                     prompt = f"Match the correct option number. Reply ONLY with the number.\nContext: {qtext}\nItem: {row_txt}\nOptions:\n{opts_str}"
                     ans = ask_ai(ai_sess, keys, key_state, prompt, temperature=0.0)
                     if not ans:
+                        del asoup
                         return False, 0.0, []
                     m = re.search(r"\d+", ans)
                     pick = int(m.group()) - 1 if m else 0
@@ -1695,11 +1822,14 @@ def solve_quiz(s, ai_sess, username, href, title, course_label, keys, key_state,
                 prompt = f"Give a concise, exact correct answer to this question:\n{qtext}"
                 ans = ask_ai(ai_sess, keys, key_state, prompt, temperature=0.0)
                 if not ans:
+                    del asoup
                     return False, 0.0, []
                 post_data[ti["name"]] = ans.strip()[:300]
 
+        form_action = urljoin(ar.url, aform["action"])
+        del asoup
         post_data["next"] = next_val
-        ar = s.post(urljoin(ar.url, aform["action"]), data=post_data, timeout=22, verify=False)
+        ar = m_post(s, form_action, data=post_data, timeout=18)
 
     if not state["running"]:
         return False, 0.0, []
@@ -1708,15 +1838,18 @@ def solve_quiz(s, ai_sess, username, href, title, course_label, keys, key_state,
         ssoup = BeautifulSoup(ar.text, "html.parser")
         sform = ssoup.find("form", action=re.compile(r"processattempt\.php"))
         if sform:
+            saction = urljoin(ar.url, sform["action"])
             sdata = build_safe_form_data(sform, include_submit=False)
             sdata["finishattempt"] = "1"
-            sub_r = s.post(urljoin(ar.url, sform["action"]), data=sdata, timeout=22, verify=False)
+            del ssoup
+            sub_r = m_post(s, saction, data=sdata, timeout=18)
             if sub_r and "review.php" in sub_r.url:
                 learn_from_review_html(sub_r.text, quiz_memory)
+        else:
+            del ssoup
 
-    check_r = s.get(href, timeout=22, verify=False)
+    check_r = m_get(s, href, timeout=18)
     passed_after, info_after, pct_after = get_quiz_grade_status(check_r.text)
-
     learn_from_quiz_view(s, check_r.text, check_r.url, quiz_memory)
 
     if passed_after is True:
@@ -1738,12 +1871,15 @@ def get_section_title(act):
     h = sec.select_one("h2, h3, .sectionname")
     return h.get_text(" ", strip=True) if h else ""
 
-def collect_course_pages(s, course_url, inner_workers=4):
-    r = s.get(course_url, timeout=22, verify=False)
+def parse_course_snapshot(s, course_url, inner_workers=4):
+    r = m_get(s, course_url, timeout=20)
     soup = BeautifulSoup(r.text, "html.parser")
     sesskey = extract_sesskey(r.text)
-    soups = [soup]
 
+    h1 = soup.find("h1")
+    course_title = h1.get_text(" ", strip=True)[:34] if (h1 and h1.get_text(strip=True)) else ""
+
+    soups = [soup]
     m = re.search(r"id=(\d+)", course_url)
     cid = m.group(1) if m else ""
     if cid:
@@ -1758,7 +1894,7 @@ def collect_course_pages(s, course_url, inner_workers=4):
         if sec_urls and len(soup.select("a[href*='/mod/quiz/view.php']")) < 3:
             def _fetch_sec(u):
                 try:
-                    sr = s.get(u, timeout=18, verify=False)
+                    sr = m_get(s, u, timeout=14)
                     return BeautifulSoup(sr.text, "html.parser")
                 except Exception:
                     return None
@@ -1766,11 +1902,80 @@ def collect_course_pages(s, course_url, inner_workers=4):
                 for ss in ex.map(_fetch_sec, sec_urls[:20]):
                     if ss:
                         soups.append(ss)
-    return soups, sesskey
 
-def process_single_course(s, ai_sess, username, course_url, course_num, total_courses, keys, key_state, inner_workers=4):
+    locked_prereqs = []
+    seen_lp = set()
+    notes = []
+    feedbacks = []
+    quiz_map = {}
+    cert_urls = []
+    manual_done_count = 0
+
+    for sp in soups:
+        for lp in extract_locked_prereqs(sp):
+            ln = norm_name(lp)
+            if ln and ln not in seen_lp:
+                seen_lp.add(ln)
+                locked_prereqs.append(lp)
+
+        for act in sp.select("li.activity, .activity-item"):
+            if not state["running"]:
+                break
+            if try_manual_mark_done(s, act, sesskey):
+                manual_done_count += 1
+
+            link = act.select_one("a.aalink, .activityname a, .activityinstance a, a[href*='/mod/']")
+            if not link or not link.get("href"):
+                continue
+            href = urljoin(course_url, link["href"]).split("#")[0]
+            title = clean_link_title(link)[:65]
+            sec_title = get_section_title(act)
+            done_flag = is_activity_done(act)
+
+            if is_cert_activity(act, href, title, sec_title):
+                if href not in cert_urls:
+                    cert_urls.append(href)
+                continue
+
+            if "/mod/quiz/view.php" in href:
+                if href not in quiz_map:
+                    quiz_map[href] = {"title": title, "done": done_flag}
+                continue
+
+            if "/mod/feedback/" in href:
+                if not done_flag:
+                    feedbacks.append((href, title))
+                continue
+
+            if "/mod/" in href and not done_flag:
+                notes.append((href, title))
+
+        for a in sp.find_all("a", href=True):
+            href = urljoin(course_url, a["href"]).split("#")[0]
+            title = clean_link_title(a)[:65]
+            if "/mod/quiz/view.php" in href and href not in quiz_map:
+                quiz_map[href] = {"title": title, "done": False}
+            elif is_cert_url(href) and href not in cert_urls:
+                cert_urls.append(href)
+
+    del soups
+    del soup
+
+    return {
+        "course_title": course_title,
+        "locked_prereqs": locked_prereqs,
+        "notes": notes,
+        "feedbacks": feedbacks,
+        "quiz_map": quiz_map,
+        "cert_urls": cert_urls,
+        "manual_done": manual_done_count
+    }
+
+def process_single_course(s, ai_sess, username, course_url, course_num, total_courses, keys, key_state, inner_workers=4, quiz_counter=None):
     course_label = f"Course {course_num}"
     short_u = username.split("@")[0]
+    if quiz_counter is None:
+        quiz_counter = {"count": 0}
     update_user_status(username, step=f"ኮርስ {course_num}/{total_courses} እየከፈተ ነው...")
 
     grades_map, grade_quizzes = fetch_course_grades_info(s, course_url)
@@ -1778,132 +1983,105 @@ def process_single_course(s, ai_sess, username, course_url, course_num, total_co
     passed_quizzes = set()
     quiz_tries = {}
     quiz_memories = {}
-    visited_urls = set()
+    queued_notes = set()
+    visited_feedback = set()
     extra_locked_prereqs = []
     c_title_set = False
     cert_downloaded = False
 
+    note_threads = []
+    note_stats = {"done": 0, "total": 0}
+    note_stats_lock = threading.Lock()
+
+    def launch_note_reader(new_notes, lbl_now):
+        if not new_notes:
+            return
+        with note_stats_lock:
+            note_stats["total"] += len(new_notes)
+            tot = note_stats["total"]
+            dn = note_stats["done"]
+        update_user_status(username, notes=f"{dn}/{tot}")
+        log(f"📖 [{short_u}|{lbl_now[:14]}] {len(new_notes)} ኖቶች ከQuiz ጎን ለጎን በፍጥነት እየታዩ ነው...")
+
+        def _bg_read():
+            def _one(item):
+                if not state["running"]:
+                    return
+                fast_view_note(s, item[0])
+                with note_stats_lock:
+                    note_stats["done"] += 1
+                    d_now = note_stats["done"]
+                    t_now = note_stats["total"]
+                if d_now % 20 == 0 or d_now == t_now:
+                    update_user_status(username, notes=f"{d_now}/{t_now}")
+                    if d_now % 60 == 0 or d_now == t_now:
+                        log(f"📖 [{short_u}|{lbl_now[:14]}] ኖት: {d_now}/{t_now} ታይቷል ✓")
+            with ThreadPoolExecutor(max_workers=inner_workers) as ex:
+                list(ex.map(_one, new_notes))
+
+        th = threading.Thread(target=_bg_read, daemon=True)
+        th.start()
+        note_threads.append(th)
+
     for _round in range(150):
         if not state["running"]:
             break
-        soups, sesskey = collect_course_pages(s, course_url, inner_workers=inner_workers)
-        main_soup = soups[0]
+        snap = parse_course_snapshot(s, course_url, inner_workers=inner_workers)
 
         if not c_title_set:
-            h1 = main_soup.find("h1")
-            if h1 and h1.get_text(strip=True):
-                course_label = h1.get_text(" ", strip=True)[:34]
+            if snap["course_title"]:
+                course_label = snap["course_title"]
             c_title_set = True
             update_user_status(username, step=f"ኮርስ {course_num}/{total_courses}: {course_label}")
 
-        locked_prereqs = []
-        seen_lp = set()
-        for sp in soups:
-            for lp in extract_locked_prereqs(sp):
-                ln = norm_name(lp)
-                if ln and ln not in seen_lp:
-                    seen_lp.add(ln)
-                    locked_prereqs.append(lp)
+        locked_prereqs = list(snap["locked_prereqs"])
+        seen_lp = {norm_name(p) for p in locked_prereqs}
         for lp in extra_locked_prereqs:
             ln = norm_name(lp)
             if ln and ln not in seen_lp:
                 seen_lp.add(ln)
                 locked_prereqs.append(lp)
 
-        reading_batch = []
-        feedback_batch = []
-        quiz_dict = {}
-        cert_urls = []
-        did_something = False
-
-        for sp in soups:
-            for act in sp.select("li.activity, .activity-item"):
-                if not state["running"]:
-                    break
-                if try_manual_mark_done(s, act, sesskey):
-                    did_something = True
-
-                link = act.select_one("a.aalink, .activityname a, .activityinstance a, a[href*='/mod/']")
-                if not link or not link.get("href"):
-                    continue
-                href = urljoin(course_url, link["href"]).split("#")[0]
-                title = clean_link_title(link)[:65]
-                sec_title = get_section_title(act)
-
-                if is_cert_activity(act, href, title, sec_title):
-                    if href not in cert_urls:
-                        cert_urls.append(href)
-                    continue
-
-                if "/mod/quiz/view.php" in href:
-                    if href not in quiz_dict:
-                        quiz_dict[href] = (title, act)
-                    continue
-
-                if "/mod/feedback/" in href and href not in visited_urls and not is_activity_done(act):
-                    feedback_batch.append((href, title))
-                    continue
-
-                if "/mod/" in href and href not in visited_urls and not is_activity_done(act):
-                    reading_batch.append((href, title))
-
-            for a in sp.find_all("a", href=True):
-                href = urljoin(course_url, a["href"]).split("#")[0]
-                title = clean_link_title(a)[:65]
-                if "/mod/quiz/view.php" in href and href not in quiz_dict:
-                    quiz_dict[href] = (title, None)
-                elif is_cert_url(href) and href not in cert_urls:
-                    cert_urls.append(href)
-
+        quiz_map = snap["quiz_map"]
         for g_href, g_title, _g_pct in grade_quizzes:
-            if g_href not in quiz_dict:
-                quiz_dict[g_href] = (g_title, None)
+            if g_href not in quiz_map:
+                quiz_map[g_href] = {"title": g_title, "done": False}
 
-        unlocked_quizzes = [(h, t, a) for h, (t, a) in quiz_dict.items()]
+        cert_urls = snap["cert_urls"]
+        did_something = snap["manual_done"] > 0
 
-        if cert_urls and not cert_downloaded and state["running"]:
-            for c_idx_u, cu in enumerate(cert_urls):
-                lbl = course_label if c_idx_u == 0 else f"{course_label}_{c_idx_u+1}"
-                if claim_course_cert(s, username, lbl, cu, silent_if_locked=True):
-                    cert_downloaded = True
-            if cert_downloaded and not locked_prereqs:
-                log(f"⚡ [{short_u}] {course_label} ሰርተፍኬት ቀድሞ ዝግጁ ነበር — ወዲያው ወርዷል!")
-                break
-
-        if reading_batch and state["running"]:
-            log(f"📚 [{short_u}|{course_label[:16]}] {len(reading_batch)} ትምህርቶችን በፍጥነት እያነበበ ነው...")
-            def _read_one(item):
-                if not state["running"]:
-                    return
-                complete_book_or_page(s, item[0])
-            with ThreadPoolExecutor(max_workers=inner_workers) as ex:
-                list(ex.map(_read_one, reading_batch))
-            for u, _t in reading_batch:
-                visited_urls.add(u)
+        new_notes = [(u, t) for (u, t) in snap["notes"] if u not in queued_notes]
+        if new_notes and state["running"]:
+            for u, _t in new_notes:
+                queued_notes.add(u)
+            launch_note_reader(new_notes, course_label)
             did_something = True
 
-        for f_url, f_title in feedback_batch:
+        for f_url, f_title in snap["feedbacks"]:
             if not state["running"]:
                 break
-            complete_feedback_activity(s, f_url)
-            visited_urls.add(f_url)
-            did_something = True
+            if f_url not in visited_feedback:
+                complete_feedback_activity(s, f_url)
+                visited_feedback.add(f_url)
+                did_something = True
 
         blocking_quizzes = []
         normal_quizzes = []
-        for q_href, q_title, q_act in unlocked_quizzes:
+        for q_href, q_info in quiz_map.items():
+            q_title = q_info["title"]
+            q_done = q_info["done"]
             is_blocking = any(names_match(q_title, lp) for lp in locked_prereqs)
             if is_blocking:
                 if q_href in passed_quizzes and quiz_tries.get(q_href, 0) < 4 and grades_map.get(q_href, 0.0) < 99.5:
                     passed_quizzes.discard(q_href)
-                blocking_quizzes.append((q_href, q_title, q_act, True))
+                blocking_quizzes.append((q_href, q_title, q_done, True))
             else:
-                normal_quizzes.append((q_href, q_title, q_act, False))
+                normal_quizzes.append((q_href, q_title, q_done, False))
 
         ordered_quizzes = blocking_quizzes + normal_quizzes
         quiz_done_this_round = False
 
-        for q_href, q_title, q_act, is_blocking in ordered_quizzes:
+        for q_href, q_title, q_done, is_blocking in ordered_quizzes:
             if not state["running"]:
                 break
             if q_href in passed_quizzes:
@@ -1913,7 +2091,7 @@ def process_single_course(s, ai_sess, username, course_url, course_num, total_co
             if not is_blocking and prev_pct is not None and prev_pct >= 80.0:
                 passed_quizzes.add(q_href)
                 continue
-            if not is_blocking and q_act is not None and is_activity_done(q_act):
+            if not is_blocking and q_done:
                 passed_quizzes.add(q_href)
                 continue
             if is_blocking and prev_pct is not None and prev_pct >= 99.5:
@@ -1930,7 +2108,7 @@ def process_single_course(s, ai_sess, username, course_url, course_num, total_co
             q_mem = quiz_memories.setdefault(q_href, {})
             tag = "🔓 " if is_blocking else ""
             update_user_status(username, step=f"ኮርስ {course_num}/{total_courses} • {q_title[:24]}")
-            log(f"📝 [{short_u}|{course_label[:16]}] {tag}{q_title} (ሙከራ {tries+1}/{max_tries})")
+            log(f"📝 [{short_u}|{course_label[:14]}] {tag}{q_title} (ሙከራ {tries+1}/{max_tries})")
 
             need_retry_mode = (tries > 0) or (is_blocking and prev_pct is not None and prev_pct < 99.5)
             ok, new_pct, discovered_prereqs = solve_quiz(
@@ -1954,6 +2132,9 @@ def process_single_course(s, ai_sess, username, course_url, course_num, total_co
 
             if ok:
                 passed_quizzes.add(q_href)
+                quiz_counter["count"] += 1
+                update_user_status(username, quizzes=quiz_counter["count"])
+
             quiz_done_this_round = True
             did_something = True
 
@@ -1968,65 +2149,65 @@ def process_single_course(s, ai_sess, username, course_url, course_num, total_co
                 lbl = course_label if c_idx_u == 0 else f"{course_label}_{c_idx_u+1}"
                 if claim_course_cert(s, username, lbl, cu, silent_if_locked=True):
                     cert_downloaded = True
-            if cert_downloaded and not locked_prereqs:
-                break
 
         if not did_something and not quiz_done_this_round:
+            still_reading = [th for th in note_threads if th.is_alive()]
+            if still_reading and state["running"]:
+                update_user_status(username, step=f"ኮርስ {course_num}/{total_courses} • ቀሪ ኖቶችን እየጨረሰ ነው...")
+                for th in still_reading:
+                    th.join(timeout=180)
+                if not cert_downloaded:
+                    continue
             if not cert_downloaded and locked_prereqs:
                 log(f"⚠️ [{short_u}] {course_label} ገና የተቆለፈ ቅድመ-ሁኔታ: {', '.join(locked_prereqs[:3])}")
             break
+
+    if state["running"]:
+        for th in note_threads:
+            if th.is_alive():
+                th.join(timeout=180)
 
     if not state["running"]:
         save_state_disk()
         return
 
     if not cert_downloaded:
-        soups, _ = collect_course_pages(s, course_url, inner_workers=inner_workers)
-        final_certs = []
-        for sp in soups:
-            for act in sp.select("li.activity, .activity-item"):
-                link = act.select_one("a.aalink, .activityname a, .activityinstance a, a[href*='/mod/']")
-                if not link or not link.get("href"):
-                    continue
-                href = urljoin(course_url, link["href"]).split("#")[0]
-                title = clean_link_title(link)
-                if is_cert_activity(act, href, title, get_section_title(act)):
-                    if href not in final_certs:
-                        final_certs.append(href)
-            for a in sp.find_all("a", href=True):
-                href = urljoin(course_url, a["href"]).split("#")[0]
-                if is_cert_url(href) and href not in final_certs:
-                    final_certs.append(href)
-        for c_idx_u, cu in enumerate(final_certs):
+        snap = parse_course_snapshot(s, course_url, inner_workers=inner_workers)
+        for c_idx_u, cu in enumerate(snap["cert_urls"]):
             lbl = course_label if c_idx_u == 0 else f"{course_label}_{c_idx_u+1}"
             if claim_course_cert(s, username, lbl, cu, silent_if_locked=False):
                 cert_downloaded = True
 
     if cert_downloaded:
-        log(f"✅ [{short_u}] {course_label} ተጠናቆ PDF ወርዷል!")
+        log(f"✅ [{short_u}] {course_label} ኖቱም Quizውም አልቆ PDF ወርዷል!")
     save_state_disk()
+    gc.collect()
 
-def run_single_account(username, password, manual_courses, keys, key_state, inner_workers):
+def run_single_account(acc_idx, username, password, manual_courses, keys, key_state, inner_workers):
+    if acc_idx > 0:
+        sleep_interruptible(min(8.0, acc_idx * 2.5))
     if not state["running"]:
         return
-    update_user_status(username, status="running", step="Login እየተደረገ ነው...", error="")
+
+    update_user_status(username, status="running", step="Login እየተደረገ ነው...", error="", notes="0/0", quizzes=0)
     login_url = "https://digitalamhara.et/dl/login/index.php"
 
     try:
         s = make_session(pool_size=max(8, inner_workers + 4), verify=False)
         ai_sess = make_session(pool_size=4, verify=True)
 
-        r = s.get(login_url, timeout=22, verify=False)
+        r = m_get(s, login_url, timeout=18)
         soup = BeautifulSoup(r.text, "html.parser")
         token_el = soup.find("input", {"name": "logintoken"})
         token = token_el["value"] if token_el else ""
+        del soup
 
-        r = s.post(login_url, data={
+        r = m_post(s, login_url, data={
             "anchor": "",
             "logintoken": token,
             "username": username,
             "password": password
-        }, timeout=22, verify=False)
+        }, timeout=18)
 
         if "login/index.php" in r.url:
             msg = "Login አልተሳካም (Email/Password ተሳስቷል)"
@@ -2046,11 +2227,15 @@ def run_single_account(username, password, manual_courses, keys, key_state, inne
                 "https://digitalamhara.et/dl/course/view.php?id=4"
             ]
 
-        log(f"📚 [{username}] {len(courses)} ኮርሶች ተገኝተዋል፤ በፍጥነት ይሰራሉ...")
+        log(f"📚 [{username}] {len(courses)} ኮርሶች ተገኝተዋል፤ ኖትና Quiz በአንድ ጊዜ ይጀምራሉ!")
+        quiz_counter = {"count": 0}
         for c_idx, c_url in enumerate(courses, start=1):
             if not state["running"]:
                 break
-            process_single_course(s, ai_sess, username, c_url, c_idx, len(courses), keys, key_state, inner_workers=inner_workers)
+            process_single_course(
+                s, ai_sess, username, c_url, c_idx, len(courses), keys, key_state,
+                inner_workers=inner_workers, quiz_counter=quiz_counter
+            )
 
         if state["running"]:
             check_my_certificates_page(s, username)
@@ -2074,13 +2259,13 @@ def run_multi_worker(accounts, manual_courses, keys, concurrency):
     try:
         provs = sorted(set(detect_provider(k) for k in keys))
         workers = max(1, min(5, int(concurrency), len(accounts)))
-        inner_workers = max(3, min(8, 12 // workers))
-        log(f"🚀 {len(accounts)} ሰዎች በ{workers} ቀጥተኛ መስመር (Parallel) ተጀምረዋል! (AI: {', '.join(provs).upper()} • {len(keys)} Key)")
+        inner_workers = max(4, min(8, 16 // workers))
+        log(f"🚀 {len(accounts)} ሰዎች በ{workers} መስመር (Hyper Parallel) ተጀምረዋል! (AI: {', '.join(provs).upper()} • {len(keys)} Key)")
 
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futures = [
-                ex.submit(run_single_account, acc["email"], acc["password"], manual_courses, keys, key_state, inner_workers)
-                for acc in accounts
+                ex.submit(run_single_account, idx, acc["email"], acc["password"], manual_courses, keys, key_state, inner_workers)
+                for idx, acc in enumerate(accounts)
             ]
             for fut in futures:
                 fut.result()
@@ -2097,10 +2282,6 @@ def run_multi_worker(accounts, manual_courses, keys, concurrency):
         save_state_disk()
 
 def get_cert_item(cid):
-    with state_lock:
-        item = cert_files.get(cid)
-    if item:
-        return item
     try:
         for fname in os.listdir(CERT_DIR):
             if fname.startswith(f"{cid}_"):
@@ -2113,8 +2294,7 @@ def get_cert_item(cid):
 
 @app.route("/")
 def index():
-    if not state.get("base_url") and request.host_url:
-        state["base_url"] = request.host_url.rstrip("/")
+    set_external_base_url(request)
     return render_template_string(HTML)
 
 @app.route("/ping")
@@ -2188,8 +2368,7 @@ def test_conn():
 
 @app.route("/start", methods=["POST"])
 def start():
-    if not state.get("base_url") and request.host_url:
-        state["base_url"] = request.host_url.rstrip("/")
+    set_external_base_url(request)
     if state["running"]:
         return jsonify({"ok": False, "message": "ቦቱ አሁንም እየሰራ ነው! መጀመሪያ '⏹️ አቁም' ይበሉ።"})
     d = request.json or {}
@@ -2218,12 +2397,12 @@ def start():
     with state_lock:
         state["aborted_reason"] = ""
         state["users"] = [
-            {"email": a["email"], "status": "queued", "step": "ወረፋ ላይ...", "certs_count": 0, "error": ""}
+            {"email": a["email"], "status": "queued", "step": "ወረፋ ላይ...", "notes": "0/0", "quizzes": 0, "certs_count": 0, "error": ""}
             for a in accounts
         ]
         new_emails = {a["email"] for a in accounts}
         state["certs"] = [c for c in state["certs"] if c.get("user") in new_emails]
-        state["logs"] = [f"🚀 {len(accounts)} አካውንት(ቶች) በአንድ ጊዜ ለመስራት ተዘጋጅተዋል..."]
+        state["logs"] = [f"🚀 {len(accounts)} አካውንት(ቶች) በHyper Mode ለመስራት ተዘጋጅተዋል..."]
 
     save_state_disk()
     threading.Thread(
@@ -2248,8 +2427,12 @@ def reset():
         state["aborted_reason"] = ""
         state["users"] = []
         state["certs"] = []
-        cert_files.clear()
         state["logs"] = ["🔄 ታሪክና የሰርተፍኬት ዝርዝር ጸድቷል። አዳዲስ ሰዎችን አስገብተህ ጀምር (API Keys እና የተማሩ መልሶች አልጠፉም)።"]
+    try:
+        for fn in os.listdir(CERT_DIR):
+            os.remove(os.path.join(CERT_DIR, fn))
+    except Exception:
+        pass
     save_state_disk()
     return jsonify({"ok": True})
 
