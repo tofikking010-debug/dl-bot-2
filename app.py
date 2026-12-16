@@ -977,4 +977,29 @@ def stop(): st["running"] = False; st["aborted_reason"] = "በተጠቃሚ ቆ�
 @app.route("/reset", methods=["POST"])
 def reset():
     st["running"] = False
-    with slk: st["aborted_reason"], st["users"], st["certs"], st["logs"] = "", [], [], ["🔄 ጸድቷል። አዳዲስ ሰዎችን አስገብተህ ጀምር (API Keys እና መልሶች አልጠፉ
+    with slk:
+        st["aborted_reason"], st["users"], st["certs"], st["logs"] = "", [], [], ["🔄 ጸድቷል። አዳዲስ ሰዎችን አስገብተህ ጀምር (API Keys እና መልሶች አልጠፉም)።"]
+    for fn in os.listdir(CDIR):
+        try:
+            os.remove(os.path.join(CDIR, fn))
+        except Exception:
+            pass
+    save_st()
+    return jsonify({"ok": True})
+
+@app.route("/status")
+def status():
+    with slk:
+        with clk:
+            cc = len(gcache)
+        return jsonify({
+            "running": st["running"],
+            "aborted_reason": st["aborted_reason"],
+            "users": st["users"],
+            "certs": st["certs"],
+            "cache_count": cc,
+            "logs": st["logs"][-150:]
+        })
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
